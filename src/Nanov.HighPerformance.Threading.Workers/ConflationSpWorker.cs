@@ -57,7 +57,7 @@ public sealed class ConflationSpWorker<TKey, TValue, THandler> : IDisposable, IW
 			threadName ?? $"ConflationSpWorker<{typeof(TKey).Name},{typeof(TValue).Name}>", RunLoop);
 	}
 
-	/// <summary>Completes when the worker has drained and exited (after Complete() or Dispose()).</summary>
+	/// <summary>Completes when the worker has drained and exited (after TryComplete() or Dispose()).</summary>
 	public Task Completion => _ring.Completion;
 
 	/// <summary>Approximate distinct keys currently queued (<c>Tail − Head</c>). Lock-free, racy by a few.</summary>
@@ -88,8 +88,8 @@ public sealed class ConflationSpWorker<TKey, TValue, THandler> : IDisposable, IW
 
 			ref var cell = ref _map.GetOrAddRef(key, out _, out var index);
 
-			// Last-wins overwrite: a single atomic reference write. Value has ONE writer (this producer); the
-			// consumer only ever CASes it back to null, so there is no lost update / torn read.
+			// Last-wins overwrite: a single atomic reference write. Value has ONE writer (this producer; the
+			// consumer never writes it), so there is no lost update / torn read.
 			Volatile.Write(ref cell.Value, value);
 
 			// Claim the cell as queued. Exchange is a full fence, so the value write above is published before
@@ -139,14 +139,8 @@ public sealed class ConflationSpWorker<TKey, TValue, THandler> : IDisposable, IW
 
 					// Release: Consuming -> Free. Fails iff the producer re-dirtied (set Available) during the read,
 					// in which case a fresh ring entry already exists → leave the cell queued (redelivered).
-					//
-					// The consumer does NOT null cell.Value: the producer is Value's single writer, and its
-					// Value-write and State-publish (Exchange) are not one atomic step, so any consumer clear can
-					// race a value the producer has written but not yet published — nulling it strands the next
-					// ring entry with a null (an NRE in the handler). A conditional clear can't distinguish that
-					// window (the read may already capture the to-be-published value). The reference is released
-					// for GC when the producer overwrites it (the key's next dispatch) or the cell is evicted
-					// (EvictFree/Place reset the cell) — never eagerly on drain. See CLAUDE.md invariants.
+					// Never null cell.Value here, not even conditionally: the producer is its single writer (see
+					// the class doc and the CLAUDE.md invariants).
 					Interlocked.CompareExchange(ref cell.State, Free, Consuming);
 
 					try {

@@ -27,11 +27,4 @@ public static class PerfTestUtil {
 		if (expected != actual)
 			throw new InvalidOperationException(message ?? $"Test failed: expected {expected}, got {actual}");
 	}
-
-	/// <summary>Busy-spin until <paramref name="condition" /> holds (used to wait on the consumer's progress).</summary>
-	public static void SpinUntil(Func<bool> condition) {
-		var spin = new SpinWait();
-		while (!condition())
-			spin.SpinOnce();
-	}
 }

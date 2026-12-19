@@ -15,5 +15,4 @@ public sealed class PerfTestType {
 	public bool IsLatency { get; }
 
 	public string Name => Type.Name;
-	public string? FullName => Type.FullName;
 }

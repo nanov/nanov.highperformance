@@ -13,8 +13,6 @@ using System.Text;
 public sealed class ComputerSpecifications {
 	public static ComputerSpecifications GetCurrent() => new();
 
-	public int LogicalCoreCount => Environment.ProcessorCount;
-
 	// Without a hardware-info dependency we can't reliably split physical vs logical cores; assume the
 	// logical count as a lower bound for the "enough cores?" warning.
 	public int PhysicalCoreCount => Environment.ProcessorCount;

@@ -263,7 +263,7 @@ exactly once.
 - `where TKey : notnull, IEquatable<TKey>` — keyed by its own `GetHashCode` / `Equals`.
 - `TValue` is **unconstrained**. A per-cell 4-state lock (not any constraint on `TValue`) provides
   exactly-once, so `TValue` may be a **value type** (zero per-item allocation — cells live inline in
-  pooled arrays, the dirty queue carries `int` indices) **or** a reference type (the handler's
+  a preallocated array, the dirty queue carries `int` indices) **or** a reference type (the handler's
   `Coalesce` may allocate; the worker itself still doesn't).
 - `default(TValue)` is the **identity** (zero / null) — a freshly-taken cell starts from it.
 

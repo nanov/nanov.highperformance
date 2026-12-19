@@ -1,10 +1,5 @@
 namespace Nanov.HighPerformance.Threading.Workers.PerfTests.Support;
 
-/// <summary>Reference-type payload (one reused instance per producer) for the copy-worker tests.</summary>
-public sealed class PerfEvent {
-	public long Value;
-}
-
 /// <summary>Value-type payload for the zero-copy value-worker tests.</summary>
 public struct PerfValueEvent {
 	public long Value;

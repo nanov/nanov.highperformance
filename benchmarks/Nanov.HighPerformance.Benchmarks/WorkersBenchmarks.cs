@@ -11,7 +11,7 @@ using Nanov.HighPerformance.Threading.Workers;
 // ================================================================================================
 //  Nanov.HighPerformance.Threading.Workers — SpWorker family vs System.Threading.Channels.
 //  Matrix: {sync, async} handler × {value (struct), reference (class)} item, at ring capacity 24
-//  and 1024, pushing 1,000,000 items through a single consumer. Zero-copy ValueSpWorker rows appear
+//  (the mixed group also 1024), pushing 10,000 items through a single consumer. Zero-copy ValueSpWorker rows appear
 //  for the struct cases. The channel row is the baseline in each group.
 // ================================================================================================
 
@@ -57,8 +57,8 @@ public readonly struct RefSumHandler : IWorkerHandler<RefMsg> {
 	public void OnCompleted(Exception? error) { }
 }
 
-// async twins — HandleAsync completes synchronously (returns default), so these measure the
-// async-worker machinery overhead, not await latency. OnError stays synchronous.
+// async twins — HandleAsync always suspends (await Task.Yield()), so these measure the async-worker
+// machinery plus one real resume per item. OnError stays synchronous.
 
 public readonly struct AsyncValueSumHandler : IAsyncWorkerHandler<ValueMsg> {
 	private readonly Box _box;
@@ -233,12 +233,12 @@ public class SyncValueBenchmarks {
 		}
 
 		w.TryComplete();
-		await w.Completion.ConfigureAwait(false); // .GetAwaiter().GetResult();
+		await w.Completion.ConfigureAwait(false);
 		return box.Sum;
 	}
 }
 
-/// <summary>Value (struct) item, ASYNC handler (sync-completing): Channel vs copy <see cref="AsyncSpWorker{T, THandler}" /> vs zero-copy <see cref="AsyncValueSpWorker{T, THandler}" />.</summary>
+/// <summary>Value (struct) item, ASYNC handler (always suspends): Channel vs copy <see cref="AsyncSpWorker{T, THandler}" /> vs zero-copy <see cref="AsyncValueSpWorker{T, THandler}" />.</summary>
 [MemoryDiagnoser]
 public class AsyncValueBenchmarks {
 	private static readonly ValueMsg Msg = new() { Key = 1, Value = 2, Timestamp = 3, Flags = 4 };
@@ -287,7 +287,7 @@ public class AsyncValueBenchmarks {
 			w.Dispatch(msg);
 
 		w.TryComplete();
-		await w.Completion.ConfigureAwait(false); // GetAwaiter().GetResult();
+		await w.Completion.ConfigureAwait(false);
 		return box.Sum;
 	}
 
@@ -304,7 +304,7 @@ public class AsyncValueBenchmarks {
 		}
 
 		w.TryComplete();
-		await w.Completion.ConfigureAwait(false); // GetAwaiter().GetResult();
+		await w.Completion.ConfigureAwait(false);
 		return box.Sum;
 	}
 }
@@ -357,12 +357,12 @@ public class SyncRefBenchmarks {
 
 		w.TryComplete();
 
-		await w.Completion.ConfigureAwait(false); // GetAwaiter().GetResult();
+		await w.Completion.ConfigureAwait(false);
 		return box.Sum;
 	}
 }
 
-/// <summary>Reference (class) item, ASYNC handler (sync-completing): Channel vs copy <see cref="AsyncSpWorker{T, THandler}" />.</summary>
+/// <summary>Reference (class) item, ASYNC handler (always suspends): Channel vs copy <see cref="AsyncSpWorker{T, THandler}" />.</summary>
 [MemoryDiagnoser]
 public class AsyncRefBenchmarks {
 	private static readonly RefMsg Ref = new() { Key = 1, Value = 2, Timestamp = 3, Flags = 4 };
@@ -410,7 +410,7 @@ public class AsyncRefBenchmarks {
 			w.Dispatch(msg);
 
 		w.TryComplete();
-		await w.Completion.ConfigureAwait(false); // GetAwaiter().GetResult();
+		await w.Completion.ConfigureAwait(false);
 		return box.Sum;
 	}
 

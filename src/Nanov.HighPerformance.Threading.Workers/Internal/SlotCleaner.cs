@@ -1,7 +1,6 @@
 namespace Nanov.HighPerformance.Threading.Workers.Internal;
 
 using System.Runtime.CompilerServices;
-using System.Runtime.InteropServices.ComTypes;
 
 /// <summary>
 ///   The bridge that lets <see cref="SpRingCore{T}" /> run a value worker's strongly-typed
@@ -13,8 +12,8 @@ using System.Runtime.InteropServices.ComTypes;
 ///     Zero-allocation and unsafe-free at the call site — only this struct touches the function
 ///     pointer. The holder is passed to the trampoline as a normal managed argument and the pointer
 ///     targets static code, so nothing here is a raw pointer into the GC heap (it survives compaction).
-///     <c>default(SlotCleaner&lt;T&gt;)</c> is the inert "no cleaner" used by the copy-based workers,
-///     which never bind one; <see cref="Clear" /> is then a no-op.
+///     <see cref="NoOp" /> is the inert cleaner the copy-based workers bind. <c>default</c> is NOT
+///     inert: its function pointer is null and <see cref="Clear" /> does not check it.
 ///   </para>
 /// </summary>
 internal readonly unsafe struct SlotCleaner<T> {
@@ -28,7 +27,7 @@ internal readonly unsafe struct SlotCleaner<T> {
 		_clear = clear;
 	}
 
-	/// <summary>Run the handler's <c>Clear</c> on the slot. No-op when no cleaner is bound.</summary>
+	/// <summary>Run the handler's <c>Clear</c> on the slot. No-op for <see cref="NoOp" />.</summary>
 	[MethodImpl(MethodImplOptions.AggressiveInlining)]
 	internal void Clear(ref T slot)
 		=> _clear(_holder!, ref slot);

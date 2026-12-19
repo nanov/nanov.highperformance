@@ -42,7 +42,7 @@ public interface IAsyncWorkerHandler<in T> {
 	///   Process one item. Invoked in FIFO order on the worker thread. The
 	///   <paramref name="cancellationToken" /> is the one passed to <c>Start</c> — forward it to
 	///   async IO so a hard stop aborts in-flight work. Sync-completing <see cref="ValueTask" />s
-	///   incur no overhead; truly async ones block the dedicated thread during their internal awaits.
+	///   incur no overhead.
 	/// </summary>
 	ValueTask HandleAsync(T item, CancellationToken cancellationToken);
 

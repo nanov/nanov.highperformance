@@ -53,7 +53,7 @@ internal sealed class SpRingCore<T> : IDisposable {
 	internal readonly T[] _buffer;
 	internal readonly int _mask;
 	// Bound by the value workers to run their handler's Clear(ref T) on a slot at release (see
-	// ClearAndAdvanceHead); stays default (inert) for the copy-based workers, which never create a HandleScope.
+	// ClearAndAdvanceHead); the copy-based workers, which never create a HandleScope, get SlotCleaner<T>.NoOp.
 	private SlotCleaner<T> _cleaner;
 	private readonly ManualResetEventSlim _itemEvt = new(false); // set when items available (dedicated-thread consumers)
 	private readonly ManualResetEventSlim _spaceEvt = new(false); // set when space freed
@@ -88,12 +88,11 @@ internal sealed class SpRingCore<T> : IDisposable {
 	private int _producing; // 0/1 — debug-only re-entrancy flag for the producer overlap guard
 #endif
 
-	// Dedicated-thread mode (sync workers + the dedicated-thread async workers).
+	// Dedicated-thread mode (sync workers).
 	internal SpRingCore(int capacity, string threadName, ThreadStart runLoop) : this(capacity, threadName, runLoop,
 		SlotCleaner<T>.NoOp) {
 	}
 
-	// Dedicated-thread mode (sync workers + the dedicated-thread async workers).
 	internal SpRingCore(int capacity, string threadName, ThreadStart runLoop, SlotCleaner<T> cleaner) {
 		capacity = (int)BitOperations.RoundUpToPowerOf2((uint)Math.Max(capacity, 1));
 		_buffer = new T[capacity];
@@ -110,8 +109,6 @@ internal sealed class SpRingCore<T> : IDisposable {
 	// for items through the async signal.
 	internal SpRingCore(int capacity) : this(capacity, SlotCleaner<T>.NoOp) { }
 
-	// ThreadPool-async mode: no dedicated thread; the worker drives an async loop via Task and waits
-	// for items through the async signal.
 	internal SpRingCore(int capacity, SlotCleaner<T> cleaner) {
 		capacity = (int)BitOperations.RoundUpToPowerOf2((uint)Math.Max(capacity, 1));
 		_buffer = new T[capacity];

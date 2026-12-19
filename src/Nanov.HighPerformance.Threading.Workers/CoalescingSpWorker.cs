@@ -18,7 +18,7 @@ using Nanov.HighPerformance.Threading.Workers.Internal;
 ///     producer-merge and consumer-take mutually exclusive, so a contribution is delivered exactly once —
 ///     never double-counted, never lost. Single producer is the caller's contract; the consumer is the
 ///     worker's own thread. <c>default(TValue)</c> is the empty value (the identity).
-///     <typeparamref name="TValue" /> may be a <b>value type</b> — cells live inline in pooled arrays, the
+///     <typeparamref name="TValue" /> may be a <b>value type</b> — cells live inline in a preallocated array, the
 ///     dirty queue carries <c>int</c> slot indices, the take is a by-value copy, and there is <b>no
 ///     per-item allocation</b> — or a <b>reference type</b>, in which case the handler's <c>Coalesce</c>
 ///     may allocate (the worker itself still allocates nothing per item).
@@ -46,7 +46,7 @@ public sealed class CoalescingSpWorker<TKey, TValue, THandler> : IDisposable, IW
 			threadName ?? $"CoalescingSpWorker<{typeof(TKey).Name},{typeof(TValue).Name}>", RunLoop);
 	}
 
-	/// <summary>Completes when the worker has drained and exited (after Complete() or Dispose()).</summary>
+	/// <summary>Completes when the worker has drained and exited (after TryComplete() or Dispose()).</summary>
 	public Task Completion => _ring.Completion;
 
 	/// <summary>Approximate dirty keys currently queued (<c>Tail − Head</c>). Lock-free, racy by a few.</summary>

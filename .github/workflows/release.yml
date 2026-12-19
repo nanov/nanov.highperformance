@@ -1,9 +1,7 @@
 name: release
 
 # Manual release. Pick the channel + bump; the version is derived from the latest GitHub release
-# (by semver precedence, official or prerelease) — see .github/scripts/compute_version.py:
-#   official:   none -> props VersionPrefix | last prerelease -> finalize (drop suffix) | last official -> bump
-#   prerelease: none -> props + '-<label>.1' | last prerelease -> next '<label>.N' | last official -> bump + '-<label>.1'
+# by .github/scripts/compute_version.py (rules in its docstring).
 on:
   workflow_dispatch:
     inputs:

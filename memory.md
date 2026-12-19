@@ -51,7 +51,6 @@ this harness cannot exercise). Known overhead mechanism if it ever matters: the 
 reads ProducerParked twice per item (ShouldFlush + PublishHead).
 - Never remove the run-boundary flush (empty ring must imply all-published — deadlock otherwise).
 - Keyed workers stay on per-item TryTakeAndAdvance.
-- Backlog (pre-existing, found in final review): a Dispatch racing TryComplete can slip an item past the exiting consumer — WaitForSpaceSlow only rechecks _completed while the ring is still full, and TryComplete doesn't Set _spaceEvt. **RESOLVED 2026-07-10 (bug #2) — see the top entry.**
 
 ## 2026-07-10 — Lock-step squeeze L2: parked-flag signaling replaces per-item cross-index edge reads
 
@@ -88,12 +87,11 @@ that suppresses producer throughput.
 - macOS / Apple-Silicon micro-benchmarks are unreliable (no pinning, thermal decay) — don't
   draw definitive conclusions from them.
 
-## 2026-06-28 — `aggressiveSpin` is a latency-mode opt-in, not a default
+## 2026-06-28 — `aggressiveSpin` lost to blocking (since removed)
 
-Added `Internal/AggressiveSpinWait.cs` (`SpinOnce(-1)`) and an opt-in `aggressiveSpin` flag on
-`SpWorker` / `ValueSpWorker`. In throughput tests the **blocking strategy beat aggressive spin**.
-- **Implication:** keep blocking as the default; treat `aggressiveSpin` as a latency-mode option
-  only. A real throughput mode would need a different design (consumer-lag + batch accumulation).
+An opt-in `aggressiveSpin` flag (`SpinOnce(-1)`) on `SpWorker` / `ValueSpWorker` lost to the
+**blocking strategy** in throughput tests; it no longer exists, and blocking is the only strategy.
+A real throughput mode would need a different design (consumer-lag + batch accumulation).
 
 ## 2026-06-27 — Conflation worker adopts cell-based nexus-notify design
 

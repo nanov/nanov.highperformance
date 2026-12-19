@@ -7,7 +7,9 @@ using NUnit.Framework;
 ///   Lost-wakeup stress guards for SpRingCore's wake signaling (see SIGNALING INVARIANT). Tiny
 ///   capacities maximize empty↔non-empty / full↔non-full boundary churn — every crossing is a
 ///   park/signal opportunity — and high item counts (0.2–1M) make a lost wakeup a near-certain plateau, which the
-///   stall watchdog turns into a fast failure instead of a hung run.
+///   stall watchdog turns into a fast failure instead of a hung run. Producer-side watchdog: Dispatch
+///   blocks on a full ring, so a lost space wakeup would hang the producer — a plateauing
+///   <c>dispatched</c> count fails fast instead.
 /// </summary>
 [TestFixture]
 public class SignalingStressTests {
@@ -70,8 +72,6 @@ public class SignalingStressTests {
 				Volatile.Write(ref dispatched, i + 1);
 			}
 		});
-		// Producer-side stall watchdog: Dispatch blocks on a full ring, so a lost space wakeup would
-		// hang the producer forever — a plateauing `dispatched` fails fast here instead.
 		WorkerTestUtil.AwaitCompletionOrStall(producer, () => Volatile.Read(ref dispatched), n);
 		w.TryComplete();
 		WorkerTestUtil.AwaitCompletionOrStall(w.Completion, () => Volatile.Read(ref state.Processed), n);
@@ -97,8 +97,6 @@ public class SignalingStressTests {
 				Volatile.Write(ref dispatched, i + 1);
 			}
 		});
-		// Producer-side stall watchdog: Dispatch blocks on a full ring, so a lost space wakeup would
-		// hang the producer forever — a plateauing `dispatched` fails fast here instead.
 		WorkerTestUtil.AwaitCompletionOrStall(producer, () => Volatile.Read(ref dispatched), n);
 		w.TryComplete();
 		WorkerTestUtil.AwaitCompletionOrStall(w.Completion, () => Volatile.Read(ref state.Processed), n);
@@ -122,8 +120,6 @@ public class SignalingStressTests {
 				Volatile.Write(ref dispatched, i + 1);
 			}
 		});
-		// Producer-side stall watchdog: Dispatch blocks on a full ring, so a lost space wakeup would
-		// hang the producer forever — a plateauing `dispatched` fails fast here instead.
 		WorkerTestUtil.AwaitCompletionOrStall(producer, () => Volatile.Read(ref dispatched), n);
 		w.TryComplete();
 		WorkerTestUtil.AwaitCompletionOrStall(w.Completion, () => Volatile.Read(ref state.Processed), n);

@@ -26,7 +26,7 @@ public sealed class SpWorker<T, THandler> : IDisposable, IWorkerQueue
 		_core = new SpRingCore<T>(capacity, threadName ?? $"SpWorker<{typeof(T).Name}>", RunLoop);
 	}
 
-	/// <summary>Completes when the worker has drained and exited (after Complete() or Dispose()).</summary>
+	/// <summary>Completes when the worker has drained and exited (after TryComplete() or Dispose()).</summary>
 	public Task Completion => _core.Completion;
 
 	/// <summary>Approximate items currently queued (<c>Tail − Head</c>). Lock-free, racy by a few.</summary>
