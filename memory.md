@@ -9,6 +9,53 @@ implication ("so don't…"). If something becomes a permanent rule, move it into
 
 ---
 
+## 2026-12-19 — Under load, release rarely: batched release + large release step (actor hosts)
+
+Park/wake diagnostics (`-p:WorkerDiagnostics=true`, `--probe`) showed OS parks ≈ 0: wake churn was
+**not** the 8-worker problem. The cost was the **eager release**: while the sender waited on a full
+ring, the worker published Head + `Set()` after every item → producer and worker in lock-step, one
+slot at a time, with the cross-core handshake paid on the (bottleneck) worker.
+- `ProducerRelease.Batched` (Disruptor-style: no per-item release for a waiting producer; it is still
+  woken by the next normal flush) cut sender full-waits 10–20×.
+- The **release step** is the big lever, not ring size: 1k ring, step 32 → 512 took 8-worker static
+  uniform 88 → 46 ns/msg (ideal 38), balanced 61 → 45. 4k ring ≈ 1k ring at the same step, and a deep
+  ring hurts balanced placement under skew (hot keys stay in flight, so pinned).
+- Actor hosts default to Batched + step = capacity/2. `SpWorker` keeps Eager + 32 (general primitive).
+- A producer-side **backlog** (`SpWorker(overflow:)`, opt-in, unused by default) measured ≈ a bigger
+  ring under sustained overload; parked, not removed. Its case would be bursts.
+- Kafka adapter loop: `Consume(0)` until null → `Flush()` (natural batch end), cap ≈ 32 × workers.
+- Messages are large reference types (~1 KB+), so **ring capacity = a cap on live messages** (memory
+  budget: workers × capacity × message size). Probe with 1 KB per-record allocations: workstation GC
+  rings ≥ 256 promote messages (35–64 gen1 GCs per 1M vs ~0 at 128) and run slower; 64 is too small
+  for batching under overload. **128 is the sweet spot.** Server GC (large gen0 budget) makes ring size
+  ≈ irrelevant to GC. With 1 KB allocated per record on the sender, the SENDER is the bottleneck
+  (~110–130 ns/msg; workers 30–60% busy): per-record allocation/deserialization on the consume thread,
+  not the hand-off, caps throughput.
+
+## 2026-12-19 — Producer-side batching: source thread batches (A), no dispatcher stage
+
+The actor host's cost was the single sender handing over runs of 1 (55–100 ns/msg at 4–8 workers,
+8 workers slower than 4). Added deferred publishing to the ring core: `SpWorker.DispatchDeferred` +
+`Flush`, `ActorHost.TellDeferred` + `Flush`. Staged items are written into their slots; ONE Tail store
+publishes the run (through the unchanged `CommitTail`, so the signaling invariant is untouched).
+Publish triggers: `Flush`, auto at `max(1, min(32, capacity/4))` staged, before blocking on a full ring
+(Disruptor's rule), before a plain `Dispatch`. `TryComplete` on the host flushes first.
+- **Result (M4, per msg, 0 alloc):** 7–18 ns batched vs 26–98 ns per-message `Tell`; 8 workers no longer
+  collapse (10–17 ns). Disruptor-rs measured the same effect (32 → 9 ns at burst 1 → 10).
+- **A vs B measured** (`ActorPipelineBenchmarks`): A = source thread `TellDeferred` + `Flush` per poll;
+  B = front `SpWorker` whose handler `TellDeferred`s and whose `OnBatchEnd` flushes. A is 2–3× faster
+  with a free-running source (7–13 vs 21–32 ns; B's dispatcher caps ~30–50M/s); with an expensive
+  consume both vanish into it (A 1–4%, B 5–10%). **Decision: A.** The flush contract lives in the Kafka
+  adapter library, invisible to users. B stays a composition if the consume thread ever saturates.
+- Head-of-line: one full worker blocks the single source in both A and B (B only adds front-ring
+  slack). Accepted as back-pressure for now; bounded per-worker overflow is the fix if it bites.
+- **No time-based linger in the hand-off.** Runs size themselves to load (smart batching); a 50 ms
+  window only adds latency. Time-based batching belongs at the Kafka fetch (`fetch.wait.max.ms`,
+  `fetch.min.bytes`) and at Save/commit. Open: µs-scale linger to save wakes when workers outpace the
+  source — measure before adding.
+- Added `IWorkerHandler<T>.OnBatchEnd()` (called at each run end, before any wait; empty inlines away).
+- Mac anomalies (10–25× off) seen in 4 rows of the A/B run; unresolved, rerun before trusting.
+
 ## 2026-07-10 — Two spotted concurrency bugs fixed (Conflation NRE + Dispatch/TryComplete race)
 
 Both pre-existing, surfaced during the throughput work; fixed TDD (red repro → fix → green), verified on
