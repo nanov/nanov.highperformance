@@ -150,7 +150,7 @@ internal sealed class MpRingCore<T> : IDisposable {
 	}
 
 	internal Exception? CompletionException() =>
-		_completeException ?? (_ct.IsCancellationRequested ? new OperationCanceledException(_ct) : null);
+		_completeException ?? (_stop || _ct.IsCancellationRequested ? new OperationCanceledException(_ct) : null);
 
 	internal void SetCompletion(Exception? exception) {
 		if (exception is OperationCanceledException)
@@ -166,14 +166,9 @@ internal sealed class MpRingCore<T> : IDisposable {
 		if (_disposed) return;
 		_disposed = true;
 		SignalStop();
-		try {
-			_thread.Join(1000);
-		}
-		catch {
-			/* ignore */
-		}
-
-		_itemEvt.Dispose();
+		// Free the event only once the consumer is gone: one still running (preempted past its _stop check)
+		// would otherwise hit ObjectDisposedException in Wait/Reset, unhandled on its own thread.
+		if (_thread.Join(1000)) _itemEvt.Dispose();
 	}
 
 	// --- producers (any thread, concurrently) ---------------------------------------------------------

@@ -35,7 +35,7 @@ public interface IWorkerHandler<in T> {
 	/// <summary>
 	///   Invoked once after the worker has drained and is about to exit. <paramref name="error" />
 	///   is <see langword="null" /> for normal completion, an <see cref="OperationCanceledException" />
-	///   for cancellation, or the exception passed to <c>TryComplete</c>. Use it to propagate
+	///   for a hard stop (cancellation or <c>Dispose</c>), or the exception passed to <c>TryComplete</c>. Use it to propagate
 	///   completion to a downstream stage in a pipeline.
 	/// </summary>
 	void OnCompleted(Exception? error);

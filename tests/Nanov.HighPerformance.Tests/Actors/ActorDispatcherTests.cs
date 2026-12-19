@@ -2,6 +2,7 @@ namespace Nanov.HighPerformance.Tests.Actors;
 
 using System.Collections.Concurrent;
 using Nanov.HighPerformance.Actors;
+using Nanov.HighPerformance.Tests.Threading.Workers;
 using NUnit.Framework;
 
 [TestFixture]
@@ -118,6 +119,19 @@ public class ActorDispatcherTests {
 			Assert.That(d.Completion.Wait(10_000), Is.True);
 			Assert.That(Interlocked.Read(ref rec.Handled), Is.EqualTo(accepted.Sum()), $"round {round}");
 		}
+	}
+
+	[Test]
+	public void Dispose_Is_A_Hard_Stop_Without_Unload() {
+		var rec = new Recorder();
+		var d = NewDispatcher(rec);
+		d.Start();
+		for (var i = 0; i < 100; i++) d.Tell(i % 10, new Msg(0, i));
+		WorkerTestUtil.AwaitProgress(() => (int)Interlocked.Read(ref rec.Handled), 100);
+		d.Dispose();
+		Assert.That(d.Completion.ContinueWith(static _ => { }).Wait(5_000), Is.True);
+		Thread.Sleep(50); // an Unload running late on a worker thread would show up here
+		Assert.That(rec.Unloaded, Is.Empty);
 	}
 
 	private static void RunProducers(int producers, Action<int> body) {

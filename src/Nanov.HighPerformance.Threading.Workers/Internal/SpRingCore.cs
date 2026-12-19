@@ -212,7 +212,7 @@ internal sealed class SpRingCore<T> : IDisposable {
 
 	/// <summary>The exception to complete with: the explicit one, else cancellation, else null.</summary>
 	internal Exception? CompletionException() =>
-		_completeException ?? (_ct.IsCancellationRequested ? new OperationCanceledException(_ct) : null);
+		_completeException ?? (_stop || _ct.IsCancellationRequested ? new OperationCanceledException(_ct) : null);
 
 	/// <summary>Resolve the completion task and tear down the cancellation registration. Call once, on exit.</summary>
 	internal void SetCompletion(Exception? exception) {
@@ -229,19 +229,21 @@ internal sealed class SpRingCore<T> : IDisposable {
 		if (_disposed) return;
 		_disposed = true;
 		SignalStop(); // wake both sides so they observe _stop and exit
+		var exited = false;
 		try {
-			if (_thread is not null)
-				_thread.Join(1000);
-			else
-				_loopTask?.Wait(1000);
+			exited = _thread is not null ? _thread.Join(1000) : _loopTask?.Wait(1000) ?? true;
 		}
 		catch {
-			/* ignore */
+			exited = true; // the loop task faulted: it has exited
 		}
-		// The consumer (thread or async loop) has exited, so the events are no longer in use.
 
-		_itemEvt.Dispose();
-		_spaceEvt.Dispose();
+		// Free the events only once the consumer is gone: one still running (preempted past its _stop check)
+		// would otherwise hit ObjectDisposedException in Wait/Reset, unhandled on its own thread.
+		if (exited) {
+			_itemEvt.Dispose();
+			_spaceEvt.Dispose();
+		}
+
 		GC.SuppressFinalize(this);
 	}
 

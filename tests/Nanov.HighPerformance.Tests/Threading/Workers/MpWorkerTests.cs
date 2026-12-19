@@ -303,7 +303,8 @@ public class MpWorkerTests {
 			Thread.Sleep(5);
 			w.Dispose();
 			foreach (var t in threads) Assert.That(t.Join(5_000), Is.True, $"round {round}: producer stuck");
-			Assert.That(w.Completion.Wait(5_000), Is.True, $"round {round}: worker stuck");
+			Assert.That(w.Completion.ContinueWith(static _ => { }).Wait(5_000), Is.True, $"round {round}: worker stuck");
+			Assert.That(w.Completion.IsCanceled, Is.True, "Dispose is a hard stop");
 		}
 	}
 
