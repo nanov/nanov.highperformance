@@ -6,6 +6,7 @@
     <Project Path="perf-tests/Nanov.HighPerformance.Threading.Workers.PerfTests/Nanov.HighPerformance.Threading.Workers.PerfTests.csproj" />
   </Folder>
   <Folder Name="/src/">
+    <Project Path="src/Nanov.HighPerformance.Actors/Nanov.HighPerformance.Actors.csproj" />
     <Project Path="src/Nanov.HighPerformance.Threading.Workers/Nanov.HighPerformance.Threading.Workers.csproj" />
   </Folder>
   <Folder Name="/tests/">

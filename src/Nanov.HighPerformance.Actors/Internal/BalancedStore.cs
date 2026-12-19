@@ -1,0 +1,248 @@
+namespace Nanov.HighPerformance.Actors.Internal;
+
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using Nanov.HighPerformance.Threading.Workers;
+
+/// <summary>
+///   What travels through a worker's ring in the balanced host: the actor's state slot (assigned by the
+///   sender), the kind, and the message. Slot, Kind, Msg packs to 16 B for an 8 B message.
+/// </summary>
+internal readonly struct SlotEnvelope<TMsg> {
+	public readonly int Slot;
+	public readonly EnvelopeKind Kind;
+	public readonly TMsg Msg;
+
+	public SlotEnvelope(int slot, EnvelopeKind kind, TMsg msg) {
+		Slot = slot;
+		Kind = kind;
+		Msg = msg;
+	}
+}
+
+/// <summary>
+///   Actor state by slot, shared by all workers. No locks: the sender assigns slots (it is the only one
+///   that maps keys), and a key's messages are only ever in flight on one worker at a time, so a slot is
+///   touched by one thread at a time. Hand-over between workers is ordered by the done-cursor release /
+///   acquire and the ring publish (see <see cref="BalancedWorker{TKey, TMsg, TState, TActor}" />).
+///   Storage is fixed-size chunks that never move. The sender grows the chunk directory by publishing a
+///   bigger copy of it (pointers only); a worker reading an older directory still finds the same chunks,
+///   and a slot in a new chunk only arrives in a message published after the new directory, so the ring's
+///   publish / read ordering makes the worker see it.
+/// </summary>
+internal sealed class SlotStore<TKey, TState> {
+	internal const int ChunkShift = 10;
+	internal const int ChunkSize = 1 << ChunkShift;
+	internal const int ChunkMask = ChunkSize - 1;
+
+	internal sealed class Chunk {
+		public readonly TKey[] Keys = new TKey[ChunkSize];
+		public readonly TState[] States = new TState[ChunkSize];
+		public readonly bool[] Loaded = new bool[ChunkSize];
+	}
+
+	private Chunk?[] _chunks;
+	private readonly Stack<int> _free = new(); // released slots, reused first; sender only
+	private int _count; // highest slot handed out + 1; written by the sender only
+
+	public SlotStore(int initialCapacity = ChunkSize) =>
+		_chunks = new Chunk?[Math.Max(1, (initialCapacity + ChunkMask) >> ChunkShift)];
+
+	/// <summary>Sender only: hand out a slot for <paramref name="key" />, a released one first.</summary>
+	public int Add(TKey key) {
+		if (!_free.TryPop(out var slot)) {
+			slot = _count;
+			if (slot >> ChunkShift == _chunks.Length) Grow();
+			_count = slot + 1;
+		}
+
+		var chunk = _chunks[slot >> ChunkShift] ??= new();
+		chunk.Keys[slot & ChunkMask] = key;
+		return slot;
+	}
+
+	[MethodImpl(MethodImplOptions.NoInlining)]
+	private void Grow() {
+		var bigger = new Chunk?[_chunks.Length * 2];
+		Array.Copy(_chunks, bigger, _chunks.Length);
+		Volatile.Write(ref _chunks, bigger);
+	}
+
+	/// <summary>
+	///   Sender only: give back the slot of an idle, unloaded key. Its state was cleared by the worker that
+	///   unloaded it (Drop), before that worker's done count — which the sender has seen — was published.
+	/// </summary>
+	public void Release(int slot) {
+		ChunkOf(slot).Keys[slot & ChunkMask] = default!;
+		_free.Push(slot);
+	}
+
+	/// <summary>Sender only, once the key is idle (its worker's done count, acquired, covers it).</summary>
+	public bool IsLoaded(int slot) => ChunkOf(slot).Loaded[slot & ChunkMask];
+
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
+	public Chunk ChunkOf(int slot) => Volatile.Read(ref _chunks)[slot >> ChunkShift]!;
+
+	/// <summary>Every chunk handed out so far. Only for shutdown, after all workers stopped.</summary>
+	public int Count => _count;
+}
+
+[StructLayout(LayoutKind.Explicit, Size = 256)]
+internal struct PaddedCursor {
+	[FieldOffset(128)] public int Value;
+}
+
+/// <summary>
+///   One worker's side of the balanced host: its own copy of the actor (a mutable struct), the shared slot
+///   store, and the DONE cursor — how many envelopes this worker has finished. The sender compares it with
+///   the position of a key's last message to decide whether the key is idle and may move; it is published
+///   only after the handling (never before, unlike the ring's head, which frees a slot before its item is
+///   handled), at the end of each run and every <see cref="PublishEvery" /> envelopes.
+/// </summary>
+internal sealed class BalancedWorker<TKey, TMsg, TState, TActor>
+	where TActor : struct, IActor<TKey, TMsg, TState> {
+	private const int PublishEvery = 32;
+
+	private readonly SlotStore<TKey, TState> _store;
+	private readonly BalancedShared _shared;
+	private TActor _actor;
+	private int _handled;
+	private int _published;
+	private PaddedCursor _done;
+
+	public BalancedWorker(TActor actor, SlotStore<TKey, TState> store, BalancedShared shared) {
+		_actor = actor;
+		_store = store;
+		_shared = shared;
+	}
+
+	/// <summary>Envelopes finished by this worker, as last published. Read by the sender.</summary>
+	public int Done => Volatile.Read(ref _done.Value);
+
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
+	public void Handle(in SlotEnvelope<TMsg> envelope) {
+		if (envelope.Kind == EnvelopeKind.Message)
+			Receive(envelope.Slot, in envelope.Msg);
+		else
+			Command(envelope.Slot, envelope.Kind);
+
+		if (++_handled - _published >= PublishEvery) Publish();
+	}
+
+	public void OnBatchEnd() {
+		if (_handled != _published) Publish();
+	}
+
+	// Release: every state write for the envelopes counted here happens-before a sender that reads it.
+	private void Publish() {
+		_published = _handled;
+		Volatile.Write(ref _done.Value, _handled);
+	}
+
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
+	private void Receive(int slot, in TMsg msg) {
+		var chunk = _store.ChunkOf(slot);
+		var i = slot & SlotStore<TKey, TState>.ChunkMask;
+		ref var state = ref chunk.States[i];
+		try {
+			if (!chunk.Loaded[i] && !Activate(chunk, i)) return; // Load failed: reported, message skipped
+			_actor.Receive(chunk.Keys[i], ref state, in msg);
+		}
+		catch (Exception ex) {
+			// Fail-stop: the state may be half-updated, so drop it without Save/Unload.
+			Drop(chunk, i);
+			Report(chunk.Keys[i], ex);
+		}
+	}
+
+	[MethodImpl(MethodImplOptions.NoInlining)]
+	private bool Activate(SlotStore<TKey, TState>.Chunk chunk, int i) {
+		try {
+			_actor.Load(chunk.Keys[i], out chunk.States[i]);
+		}
+		catch (Exception ex) {
+			chunk.States[i] = default!;
+			Report(chunk.Keys[i], ex);
+			return false;
+		}
+
+		chunk.Loaded[i] = true;
+		Interlocked.Increment(ref _shared.Resident);
+		return true;
+	}
+
+	[MethodImpl(MethodImplOptions.NoInlining)]
+	private void Command(int slot, EnvelopeKind kind) {
+		var chunk = _store.ChunkOf(slot);
+		var i = slot & SlotStore<TKey, TState>.ChunkMask;
+		try {
+			switch (kind) {
+				case EnvelopeKind.Load:
+					if (!chunk.Loaded[i]) Activate(chunk, i);
+					break;
+				case EnvelopeKind.Save:
+					if (chunk.Loaded[i]) _actor.Save(chunk.Keys[i], in chunk.States[i]);
+					break;
+				case EnvelopeKind.Unload:
+					if (!chunk.Loaded[i]) break;
+					_actor.Unload(chunk.Keys[i], ref chunk.States[i]);
+					Drop(chunk, i); // only after Unload succeeded: a failed Unload keeps the state
+					break;
+			}
+		}
+		catch (Exception ex) {
+			Report(chunk.Keys[i], ex);
+		}
+	}
+
+	private void Drop(SlotStore<TKey, TState>.Chunk chunk, int i) {
+		chunk.States[i] = default!;
+		if (!chunk.Loaded[i]) return;
+		chunk.Loaded[i] = false;
+		Interlocked.Decrement(ref _shared.Resident);
+	}
+
+	private void Report(TKey key, Exception error) {
+		try {
+			_actor.OnError(key, error);
+		}
+		catch {
+			// OnError must not take the worker (and every actor it hosts) down.
+		}
+	}
+
+	// Graceful completion: the last worker to finish unloads every resident actor. By then every worker
+	// has stopped (the countdown's full fence orders their writes before this), so any thread may touch
+	// any slot. A hard stop on any worker skips it: state is dropped, as in ActorHost.
+	public void OnCompleted(Exception? error) {
+		if (error is not null) Volatile.Write(ref _shared.Aborted, true);
+		if (Interlocked.Decrement(ref _shared.Running) != 0 || Volatile.Read(ref _shared.Aborted)) return;
+		for (var slot = 0; slot < _store.Count; slot++)
+			Command(slot, EnvelopeKind.Unload);
+	}
+}
+
+/// <summary>Counters shared by the balanced host's workers (cold paths only).</summary>
+internal sealed class BalancedShared {
+	public int Resident;
+	public int Running;
+	public bool Aborted;
+}
+
+/// <summary>Adapts a <see cref="BalancedWorker{TKey, TMsg, TState, TActor}" /> to the worker's struct-handler contract.</summary>
+internal readonly struct BalancedHandler<TKey, TMsg, TState, TActor> : IWorkerHandler<SlotEnvelope<TMsg>>
+	where TActor : struct, IActor<TKey, TMsg, TState> {
+	private readonly BalancedWorker<TKey, TMsg, TState, TActor> _worker;
+
+	public BalancedHandler(BalancedWorker<TKey, TMsg, TState, TActor> worker) => _worker = worker;
+
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
+	public void Handle(SlotEnvelope<TMsg> item) => _worker.Handle(in item);
+
+	public void OnBatchEnd() => _worker.OnBatchEnd();
+
+	// BalancedWorker catches and reports every actor failure itself; nothing reaches here.
+	public void OnError(Exception error) { }
+
+	public void OnCompleted(Exception? error) => _worker.OnCompleted(error);
+}
