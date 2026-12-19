@@ -5,7 +5,7 @@
 # Nanov.HighPerformance
 
 High-performance, low-allocation concurrency building blocks for .NET — zero per-message allocation,
-lock-free where it counts, AOT-compatible. Targets **net9.0** and **net10.0**.
+lock-free where it counts, AOT-compatible. Targets **net10.0** and **net11.0**.
 
 The repository is organized as focused, independently-packaged libraries. Today there is one:
 
@@ -31,7 +31,7 @@ full API, semantics, usage, and performance notes.
 # Build for both target frameworks
 dotnet build -c Release
 
-# Run the test suite (net9.0 + net10.0)
+# Run the test suite (net10.0 + net11.0)
 dotnet test -c Release
 
 # Run benchmarks (Release only)
