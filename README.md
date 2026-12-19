@@ -23,6 +23,7 @@ full API, semantics, usage, and performance notes.
 | `src/Nanov.HighPerformance.Threading.Workers` | The SPSC worker family library. |
 | `tests/Nanov.HighPerformance.Tests` | NUnit tests (run on both target frameworks). |
 | `benchmarks/Nanov.HighPerformance.Benchmarks` | BenchmarkDotNet harness. |
+| `perf-tests/Nanov.HighPerformance.Threading.Workers.PerfTests` | Throughput / latency (HdrHistogram) harness. |
 
 ## Build, test, benchmark
 

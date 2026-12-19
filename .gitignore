@@ -17,6 +17,8 @@ BenchmarkDotNet.Artifacts/
 
 ## Agent / tooling
 .serena/
+.superpowers/
+.claude/
 
 ## Local perf captures (machine-specific, never committed)
 perf-local/
