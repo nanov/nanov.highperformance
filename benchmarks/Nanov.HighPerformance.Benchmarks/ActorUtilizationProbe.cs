@@ -19,11 +19,16 @@ using Nanov.HighPerformance.Actors;
 
 /// <summary>A production-shaped message: a reference type of about 1 KB.</summary>
 public sealed class ProbeRecord {
-	public readonly long Amount = 1;
+	public long Amount = 1; // a merging actor folds counts in here
 	public readonly byte[] Payload = new byte[1000];
 }
 
-public readonly struct ProbeActor : IActor<int, ProbeRecord, AccountState> {
+/// <summary>The probes' actors expose the counters they record handled messages into.</summary>
+public interface IProbeActor {
+	ProbeCounters Counters { get; }
+}
+
+public readonly struct ProbeActor : IActor<int, ProbeRecord, AccountState>, IProbeActor {
 	[ThreadStatic] private static long[]? t_count; // one counter per worker thread
 
 	private readonly ProbeCounters _counters;
@@ -34,6 +39,8 @@ public readonly struct ProbeActor : IActor<int, ProbeRecord, AccountState> {
 		_spin = spin;
 	}
 
+	public ProbeCounters Counters => _counters;
+
 	public void Load(int key, out AccountState state) => state = new();
 	public void Save(int key, in AccountState state) { }
 	public void Unload(int key, ref AccountState state) { }
@@ -42,10 +49,32 @@ public readonly struct ProbeActor : IActor<int, ProbeRecord, AccountState> {
 		if (_spin != 0) Thread.SpinWait(_spin);
 		state.Total += msg.Amount + msg.Payload[0];
 		var count = t_count ??= _counters.Register();
-		count[0]++;
+		count[0] += msg.Amount; // messages, including those merged into this one
 	}
 
 	public void OnError(int key, Exception error) { }
+}
+
+/// <summary><see cref="ProbeActor" /> that merges: a worker sums an actor's held-back messages into one.</summary>
+public readonly struct MergingProbeActor : IActor<int, ProbeRecord, AccountState>, IProbeActor {
+	private readonly ProbeActor _inner;
+
+	public MergingProbeActor(ProbeActor inner) => _inner = inner;
+
+	public ProbeCounters Counters => _inner.Counters;
+
+	public static bool Merges => true;
+
+	public static bool TryMerge(int key, ref ProbeRecord pending, in ProbeRecord next) {
+		pending.Amount += next.Amount;
+		return true;
+	}
+
+	public void Load(int key, out AccountState state) => _inner.Load(key, out state);
+	public void Save(int key, in AccountState state) => _inner.Save(key, in state);
+	public void Unload(int key, ref AccountState state) => _inner.Unload(key, ref state);
+	public void Receive(int key, ref AccountState state, in ProbeRecord msg) => _inner.Receive(key, ref state, in msg);
+	public void OnError(int key, Exception error) => _inner.OnError(key, error);
 }
 
 /// <summary>Per-thread message counters, each on its own cache line, registered on first use.</summary>

@@ -9,6 +9,22 @@ implication ("so don't…"). If something becomes a permanent rule, move it into
 
 ---
 
+## 2026-12-20 — Merging actor messages: on the workers, not the dispatcher
+
+An actor opts in with `static bool Merges => true` + `static bool TryMerge(key, ref pending, in next)`
+(static virtual members of `IActor`, default off: a JIT-time constant, so non-merging actors pay
+nothing). `BalancedWorker` holds back one message per actor for the run it drains (window: 64 actors),
+folds later ones in, delivers at run end or when the window fills.
+- **Why the workers:** the dispatcher is the ceiling (~80 ns/msg) and the workers sit 30–60% idle, so
+  the fold runs where there is headroom.
+- **The invariant:** Done is published only after every held-back message is received, so a key
+  can't move to another worker while one of its messages is held. A window flush must happen BEFORE
+  counting the envelope that triggered it (the review caught the opposite order).
+- A refused merge or a command (Load/Save/Unload) delivers the held-back message first: per-actor order
+  holds. `ActorHost` (static hashing) doesn't merge.
+- Measured: a hot-key load test went from 400k messages to ~100–118k receives. Throughput not yet
+  measured (machine at load 30+).
+
 ## 2026-12-20 — Multi-producer: MpWorker + ActorDispatcher (M4)
 
 Several producers (consume threads, request handlers) must reach the same actors; cross-producer order

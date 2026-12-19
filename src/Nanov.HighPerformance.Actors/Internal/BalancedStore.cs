@@ -39,6 +39,11 @@ internal sealed class SlotStore<TKey, TState> {
 		public readonly TKey[] Keys = new TKey[ChunkSize];
 		public readonly TState[] States = new TState[ChunkSize];
 		public readonly bool[] Loaded = new bool[ChunkSize];
+
+		// Merging actors: index + 1 of the slot's held-back message in its worker's merge window, 0 if none.
+		// Only the worker that has the slot in flight touches it, and it is back to 0 before that worker
+		// publishes its done count, so the next worker to get the key starts from 0.
+		public readonly int[] Pending = new int[ChunkSize];
 	}
 
 	private Chunk?[] _chunks;
@@ -102,6 +107,13 @@ internal struct PaddedCursor {
 internal sealed class BalancedWorker<TKey, TMsg, TState, TActor>
 	where TActor : struct, IActor<TKey, TMsg, TState> {
 	private const int PublishEvery = 32;
+	private const int MergeWindow = 64; // merging actors: held-back messages (distinct actors) per worker
+
+	// Merging actors only (TActor.Merges): the held-back messages, in first-seen order. A slot of -1 marks
+	// an entry already delivered early (by a command for its actor).
+	private readonly int[] _pendingSlots = TActor.Merges ? new int[MergeWindow] : [];
+	private readonly TMsg[] _pendingMsgs = TActor.Merges ? new TMsg[MergeWindow] : [];
+	private int _pendingCount;
 
 	private readonly SlotStore<TKey, TState> _store;
 	private readonly BalancedShared _shared;
@@ -121,6 +133,11 @@ internal sealed class BalancedWorker<TKey, TMsg, TState, TActor>
 
 	[MethodImpl(MethodImplOptions.AggressiveInlining)]
 	public void Handle(in SlotEnvelope<TMsg> envelope) {
+		if (TActor.Merges) {
+			HandleMerging(in envelope);
+			return;
+		}
+
 		if (envelope.Kind == EnvelopeKind.Message)
 			Receive(envelope.Slot, in envelope.Msg);
 		else
@@ -130,7 +147,75 @@ internal sealed class BalancedWorker<TKey, TMsg, TState, TActor>
 	}
 
 	public void OnBatchEnd() {
+		if (TActor.Merges) DeliverPending();
 		if (_handled != _published) Publish();
+	}
+
+	// Merging: a message is held back until the run ends (or the window fills), and later messages for the
+	// same actor fold into it. The done count is published only after every held-back message is received
+	// (DeliverPending), so the sender can't see the key idle, and move it, while this worker still holds
+	// one of its messages. Per-actor order: a message that won't merge, or a command, first delivers the
+	// held-back one.
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
+	private void HandleMerging(in SlotEnvelope<TMsg> envelope) {
+		var slot = envelope.Slot;
+		var chunk = _store.ChunkOf(slot);
+		var i = slot & SlotStore<TKey, TState>.ChunkMask;
+		var at = chunk.Pending[i];
+		// A new entry into a full window: empty it (which publishes Done) BEFORE counting this envelope, so
+		// the published count never covers a message still held back.
+		if (at == 0 && envelope.Kind == EnvelopeKind.Message && _pendingCount == MergeWindow) DeliverPending();
+		_handled++;
+		if (envelope.Kind != EnvelopeKind.Message) {
+			if (at != 0) DeliverOne(at - 1, chunk, i);
+			Command(slot, envelope.Kind);
+			return;
+		}
+
+		if (at != 0) {
+			if (TryMerge(chunk.Keys[i], ref _pendingMsgs[at - 1], in envelope.Msg)) return;
+			Receive(slot, in _pendingMsgs[at - 1]); // won't merge: the older one goes first
+			_pendingMsgs[at - 1] = envelope.Msg;
+			return;
+		}
+
+		_pendingSlots[_pendingCount] = slot;
+		_pendingMsgs[_pendingCount] = envelope.Msg;
+		chunk.Pending[i] = ++_pendingCount;
+	}
+
+	private bool TryMerge(TKey key, ref TMsg pending, in TMsg next) {
+		try {
+			return TActor.TryMerge(key, ref pending, in next);
+		}
+		catch (Exception ex) {
+			Report(key, ex);
+			return false;
+		}
+	}
+
+	// A command for an actor with a held-back message: receive that message first.
+	[MethodImpl(MethodImplOptions.NoInlining)]
+	private void DeliverOne(int index, SlotStore<TKey, TState>.Chunk chunk, int i) {
+		chunk.Pending[i] = 0;
+		var slot = _pendingSlots[index];
+		_pendingSlots[index] = -1;
+		Receive(slot, in _pendingMsgs[index]);
+		_pendingMsgs[index] = default!;
+	}
+
+	// Receive every held-back message in first-seen order, empty the window, publish the done count.
+	private void DeliverPending() {
+		for (var k = 0; k < _pendingCount; k++) {
+			var slot = _pendingSlots[k];
+			if (slot < 0) continue;
+			_store.ChunkOf(slot).Pending[slot & SlotStore<TKey, TState>.ChunkMask] = 0;
+			Receive(slot, in _pendingMsgs[k]);
+			_pendingMsgs[k] = default!;
+		}
+
+		_pendingCount = 0;
+		Publish();
 	}
 
 	// Release: every state write for the envelopes counted here happens-before a sender that reads it.

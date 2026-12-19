@@ -352,6 +352,7 @@ Library rules, not adapter advice:
 | M2 | `ActorHost`: static hashing, Load/Save/Unload lifecycle | done |
 | M3 | `BalancedActorHost`: load-balanced placement, shared slot store, slot reuse | done |
 | M4 | Multi-producer host: `ActorDispatcher` (an `MpWorker` in front of `BalancedActorHost`) | done |
+| M4b | Merging: an actor opts in (`Merges`, `TryMerge`); each balanced worker folds an actor's messages within a run | done |
 | M5 | Kafka adapter: the consume loop of section 5.1, offsets, rebalance callbacks | — |
 | M6 | Shards: assign/revoke, shard → worker table, resizing | — |
 | M7 | Pod governor: memory budget, eviction policy | — |

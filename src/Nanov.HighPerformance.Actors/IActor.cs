@@ -48,4 +48,22 @@ public interface IActor<TKey, TMsg, TState> {
 	///   the worker keeps serving its other actors.
 	/// </summary>
 	void OnError(TKey key, Exception error);
+
+	/// <summary>
+	///   Opt in to merging (<see cref="BalancedActorHost{TKey, TMsg, TState, TActor}" /> only): when true, a
+	///   worker holds back each actor's message for the rest of the run it is draining and folds later
+	///   messages for the same actor into it through <see cref="TryMerge" />, so the actor receives one
+	///   message instead of many. A JIT-time constant per actor type: false costs nothing.
+	/// </summary>
+	static virtual bool Merges => false;
+
+	/// <summary>
+	///   Fold <paramref name="next" /> into <paramref name="pending" />, both for <paramref name="key" />,
+	///   <paramref name="pending" /> sent first: last-wins (<c>pending = next</c>), a sum, or any combine
+	///   for which receiving the result equals receiving both in order. Return false to keep them apart:
+	///   <paramref name="pending" /> is then received first, and <paramref name="next" /> becomes the
+	///   pending message. Runs on the worker; if it throws, the error goes to <see cref="OnError" /> and
+	///   the two are received separately.
+	/// </summary>
+	static virtual bool TryMerge(TKey key, ref TMsg pending, in TMsg next) => false;
 }
