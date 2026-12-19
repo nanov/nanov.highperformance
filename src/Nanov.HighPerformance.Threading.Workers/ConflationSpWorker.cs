@@ -1,7 +1,6 @@
 namespace Nanov.HighPerformance.Threading.Workers;
 
 using System;
-using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Threading;
 using Nanov.HighPerformance.Threading.Workers.Internal;
@@ -46,9 +45,6 @@ public sealed class ConflationSpWorker<TKey, TValue, THandler> : IDisposable, IW
 	private readonly SpRingCore<int> _ring; // dirty-cell index queue (FIFO SPSC)
 	private readonly CoalescingKeyMap<TKey, TValue> _map; // producer-private; cells reached by index
 	private THandler _handler; // mutable struct — Handle/OnError/OnCompleted go through this field
-#if DEBUG
-	private int _producing; // DEBUG-only producer overlap guard (whole Dispatch is the transaction)
-#endif
 
 	public ConflationSpWorker(THandler handler, int capacity, string? threadName = null) {
 		_handler = handler;
@@ -79,7 +75,7 @@ public sealed class ConflationSpWorker<TKey, TValue, THandler> : IDisposable, IW
 	///   key never blocks; a new pending key blocks when <see cref="Capacity" /> keys are already pending.
 	/// </summary>
 	public bool Dispatch(TKey key, TValue value) {
-		DebugBeginProduce();
+		_ring.DebugBeginProduce(); // DEBUG-only overlap guard; the whole Dispatch is the transaction
 		try {
 			// Hard stop (Dispose/cancel) tears the map down, so bail before touching it. The soft-complete
 			// path keeps the map valid and is rejected later by TryEnqueue (→ rollback → false).
@@ -101,14 +97,14 @@ public sealed class ConflationSpWorker<TKey, TValue, THandler> : IDisposable, IW
 			// prev was Free (new/drained) or Consuming (consumer dequeued already & is mid-read) → the index is
 			// NOT in the ring → enqueue it once. On Consuming, the consumer's closing Consuming→Free CAS will
 			// fail (state is now Available) and this fresh ring entry redelivers the latest value.
-			if (_ring.TryEnqueue(index))
+			if (_ring.TryEnqueueUnguarded(index))
 				return true;
 
 			Volatile.Write(ref cell.State, Free); // worker not accepting (completed/stopped) → undo the mark
 			return false;
 		}
 		finally {
-			DebugEndProduce();
+			_ring.DebugEndProduce();
 		}
 	}
 
@@ -163,21 +159,5 @@ public sealed class ConflationSpWorker<TKey, TValue, THandler> : IDisposable, IW
 
 			_ring.SetCompletion(ex);
 		}
-	}
-
-	[Conditional("DEBUG")]
-	private void DebugBeginProduce() {
-#if DEBUG
-		if (Interlocked.Exchange(ref _producing, 1) != 0)
-			throw new InvalidOperationException(
-				"Concurrent producer detected — ConflationSpWorker requires single-producer (non-overlapping) access.");
-#endif
-	}
-
-	[Conditional("DEBUG")]
-	private void DebugEndProduce() {
-#if DEBUG
-		Volatile.Write(ref _producing, 0);
-#endif
 	}
 }

@@ -65,6 +65,7 @@ internal sealed class SpRingCore<T> : IDisposable {
 	private CancellationToken _ct;
 	private CancellationTokenRegistration _ctRegistration;
 	private bool _disposed;
+	private Task? _loopTask; // ThreadPool-async mode only: the worker's consume loop (see StartLoop)
 	private volatile bool _stop; // hard stop (Dispose / cancel) — drop remaining
 	// Consumer index (Head) and producer index (Tail) on separate cache lines: each is written every
 	// item by a different core, so co-locating them ping-pongs the line. 128-byte stride covers Apple
@@ -93,29 +94,23 @@ internal sealed class SpRingCore<T> : IDisposable {
 		SlotCleaner<T>.NoOp) {
 	}
 
-	internal SpRingCore(int capacity, string threadName, ThreadStart runLoop, SlotCleaner<T> cleaner) {
-		capacity = (int)BitOperations.RoundUpToPowerOf2((uint)Math.Max(capacity, 1));
-		_buffer = new T[capacity];
-		_mask = capacity - 1;
-		_flushThreshold = Math.Max(1, Math.Min(32, capacity >> 2));
-		_thread = new Thread(runLoop) {
-			IsBackground = true,
-			Name = threadName
-		};
-		_cleaner = cleaner;
+	internal SpRingCore(int capacity, string threadName, ThreadStart runLoop, SlotCleaner<T> cleaner)
+		: this(capacity, cleaner, new Thread(runLoop) { IsBackground = true, Name = threadName }) {
 	}
 
 	// ThreadPool-async mode: no dedicated thread; the worker drives an async loop via Task and waits
 	// for items through the async signal.
 	internal SpRingCore(int capacity) : this(capacity, SlotCleaner<T>.NoOp) { }
 
-	internal SpRingCore(int capacity, SlotCleaner<T> cleaner) {
+	internal SpRingCore(int capacity, SlotCleaner<T> cleaner) : this(capacity, cleaner, null) { }
+
+	private SpRingCore(int capacity, SlotCleaner<T> cleaner, Thread? thread) {
 		capacity = (int)BitOperations.RoundUpToPowerOf2((uint)Math.Max(capacity, 1));
 		_buffer = new T[capacity];
 		_mask = capacity - 1;
 		_flushThreshold = Math.Max(1, Math.Min(32, capacity >> 2));
-		_thread = null;
-		_itemReadyAsync = new AsyncAutoResetEvent();
+		_thread = thread;
+		_itemReadyAsync = thread is null ? new AsyncAutoResetEvent() : null;
 		_cleaner = cleaner;
 	}
 
@@ -130,7 +125,29 @@ internal sealed class SpRingCore<T> : IDisposable {
 		_ct = ct;
 		if (ct.CanBeCanceled)
 			_ctRegistration = ct.Register(static s => ((SpRingCore<T>)s!).OnCancel(), this);
-		_thread?.Start(); // ThreadPool-async workers launch their own loop after Start
+		_thread?.Start(); // ThreadPool-async workers launch their own loop after Start (StartLoop)
+	}
+
+	/// <summary>
+	///   ThreadPool-async mode: run the worker's consume loop with ExecutionContext flow suppressed. The
+	///   loop is decoupled infrastructure: an AsyncLocal / Activity.Current set by the caller of Start must
+	///   NOT flow across the queue into the handler (per-item context belongs in the item), and a clean EC
+	///   keeps the loop's awaits cheap. ConfigureAwait(false) only drops the SynchronizationContext, not EC.
+	///   <see cref="Dispose" /> joins the loop.
+	/// </summary>
+	internal void StartLoop(Func<Task> runLoopAsync) {
+		var suppressed = false;
+		if (!ExecutionContext.IsFlowSuppressed()) {
+			ExecutionContext.SuppressFlow();
+			suppressed = true;
+		}
+
+		try {
+			_loopTask = Task.Run(runLoopAsync);
+		}
+		finally {
+			if (suppressed) ExecutionContext.RestoreFlow();
+		}
 	}
 
 	private void OnCancel() => SignalStop();
@@ -172,16 +189,16 @@ internal sealed class SpRingCore<T> : IDisposable {
 		if (_disposed) return;
 		_disposed = true;
 		SignalStop(); // wake both sides so they observe _stop and exit
-		if (_thread is not null) {
-			try {
+		try {
+			if (_thread is not null)
 				_thread.Join(1000);
-			}
-			catch {
-				/* ignore */
-			}
+			else
+				_loopTask?.Wait(1000);
 		}
-		// ThreadPool-async workers await their loop Task before calling Dispose, so the events are
-		// no longer in use by the consumer here.
+		catch {
+			/* ignore */
+		}
+		// The consumer (thread or async loop) has exited, so the events are no longer in use.
 
 		_itemEvt.Dispose();
 		_spaceEvt.Dispose();
@@ -246,14 +263,22 @@ internal sealed class SpRingCore<T> : IDisposable {
 	[MethodImpl(MethodImplOptions.AggressiveInlining)]
 	internal bool TryEnqueue(T item) {
 		DebugBeginProduce();
-		if (!TryReserve(out var tail)) {
-			DebugEndProduce();
+		var accepted = TryEnqueueUnguarded(item);
+		DebugEndProduce();
+		return accepted;
+	}
+
+	/// <summary>
+	///   <see cref="TryEnqueue" /> without the DEBUG overlap guard, for producers whose own transaction
+	///   already holds it (the keyed workers guard their whole <c>Dispatch</c>).
+	/// </summary>
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
+	internal bool TryEnqueueUnguarded(T item) {
+		if (!TryReserve(out var tail))
 			return false;
-		}
 
 		SlotRef(tail) = item;
 		CommitTail(tail);
-		DebugEndProduce();
 		return true;
 	}
 
@@ -270,7 +295,7 @@ internal sealed class SpRingCore<T> : IDisposable {
 #if DEBUG
 		if (Interlocked.Exchange(ref _producing, 1) != 0)
 			throw new InvalidOperationException(
-				"Concurrent producer detected — SpWorker requires single-producer (non-overlapping) access.");
+				"Concurrent producer detected — SPSC workers require single-producer (non-overlapping) access.");
 #endif
 	}
 
@@ -314,7 +339,10 @@ internal sealed class SpRingCore<T> : IDisposable {
 	///   <see cref="PublishHead" /> per <see cref="ShouldFlush" /> — and ALWAYS flush at run
 	///   boundaries, i.e. before every re-claim/park: an empty ring implies everything is published
 	///   (the no-deadlock rule; see BATCHED HEAD PUBLISH in CLAUDE.md). The keyed workers keep the
-	///   per-item <see cref="TryTakeAndAdvance" /> path.
+	///   per-item <see cref="TryTakeAndAdvance" /> path. The clear is skipped for blittable
+	///   <typeparamref name="T" />: <see cref="RuntimeHelpers.IsReferenceOrContainsReferences{T}" /> is a JIT
+	///   intrinsic folded to a constant per closed generic; reference (or ref-containing)
+	///   <typeparamref name="T" /> is still cleared so the ring doesn't pin it.
 	/// </summary>
 	[MethodImpl(MethodImplOptions.AggressiveInlining)]
 	internal bool TryTake(int head, out T item) {
@@ -364,37 +392,18 @@ internal sealed class SpRingCore<T> : IDisposable {
 	private void AdvanceHead(int head) => PublishHead(head + 1);
 
 	/// <summary>
-	///   Per-item run drain for the run-claim consumer: hard-stop check (drops the item on cancel/dispose),
-	///   then <see cref="TakeAndAdvance" />. False = the run is cut short by a hard stop; the loop exits.
+	///   Per-item run drain for the run-claim consumer: <see cref="TryTake" /> (hard-stop check, copy-out,
+	///   clear), then advance + space-signal the ring (<see cref="AdvanceHead" />) — free the slot eagerly,
+	///   before the handler runs, so a slow handler can never stall the producer (only one item is ever
+	///   in-flight in the handler). False = the run is cut short by a hard stop; the loop exits.
 	/// </summary>
 	[MethodImpl(MethodImplOptions.AggressiveInlining)]
 	internal bool TryTakeAndAdvance(int head, out T item) {
-		if (_stop) {
-			item = default!;
+		if (!TryTake(head, out item))
 			return false;
-		}
 
-		item = TakeAndAdvance(head);
-		return true;
-	}
-
-	/// <summary>
-	///   Copy the item out of slot <paramref name="head" />, clear the slot, and advance + space-signal
-	///   the ring (<see cref="AdvanceHead" />) — i.e. free the slot eagerly, before the handler runs, so
-	///   a slow handler can never stall the producer (only one item is ever in-flight in the handler).
-	///   The clear is skipped for blittable <typeparamref name="T" />: <see cref="RuntimeHelpers.IsReferenceOrContainsReferences{T}" />
-	///   is a JIT intrinsic folded to a constant per closed generic, so the clear (and its write) vanishes
-	///   for e.g. <see cref="int" /> or a struct of primitives; reference (or ref-containing) <typeparamref name="T" />
-	///   is still cleared so the ring doesn't pin it.
-	/// </summary>
-	[MethodImpl(MethodImplOptions.AggressiveInlining)]
-	private T TakeAndAdvance(int head) {
-		ref var slot = ref SlotRef(head);
-		var item = slot;
-		if (RuntimeHelpers.IsReferenceOrContainsReferences<T>())
-			slot = default!;
 		AdvanceHead(head);
-		return item;
+		return true;
 	}
 
 	/// <summary>

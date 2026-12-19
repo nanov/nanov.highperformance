@@ -142,9 +142,9 @@ Regression net: `BatchedReleaseTests` (+ `SignalingStressTests` for the park chu
     pool — no thread parked per `await` — so it
     matches/beats `Channel<T>` for truly-async serial handlers. The scope worker reads + `Release()`s
     the `HandleScope` **synchronously before any await** (ref struct can't cross await); `Dispose`
-    `SignalStop()`s, `_loopTask?.Wait()`s, then `_core.Dispose()`. (We removed the old dedicated-thread
+    is `_core.Dispose()`: `SignalStop()`, join the loop task (`StartLoop` keeps it), free the events. (We removed the old dedicated-thread
     async workers and their `_processDoneEvt` rendezvous — don't reintroduce them.)
-  - *EC suppression:* `Start` wraps the `Task.Run` in `ExecutionContext.SuppressFlow()` so the loop
+  - *EC suppression:* `Start` → `SpRingCore.StartLoop` wraps the `Task.Run` in `ExecutionContext.SuppressFlow()` so the loop
     runs with a clean EC — the start-caller's `AsyncLocal`/`Activity.Current` is captured once at
     `Start` and would otherwise wrongly wrap *every* handler invocation. Items are decoupled; per-item
     context belongs in the item, not ambient state. Keep the suppression.
@@ -188,7 +188,8 @@ Regression net: `BatchedReleaseTests` (+ `SignalingStressTests` for the park chu
 
 `SpRingCore.DebugBeginProduce`/`DebugEndProduce` (`[Conditional("DEBUG")]` + bodies/field under
 `#if DEBUG`) detect *overlapping* producers via an `Interlocked` flag — copy path wraps
-`TryEnqueue`, scope path spans `Publish()`→`PublishScope.Dispose()`. It detects concurrency/overlap
+`TryEnqueue`, scope path spans `Publish()`→`PublishScope.Dispose()`, keyed workers span their whole
+`Dispatch` (map + cell + `TryEnqueueUnguarded`) with the core's guard — no private copies. It detects concurrency/overlap
 (incl. two open scopes / a forgotten `using`), NOT thread identity (serial cross-thread is legal).
 Compiles to nothing in Release. If you add producer entry points, guard them the same way.
 

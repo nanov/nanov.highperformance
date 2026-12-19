@@ -21,7 +21,6 @@ public sealed class AsyncSpWorker<T, THandler> : IDisposable, IWorkerQueue
 	where THandler : struct, IAsyncWorkerHandler<T> {
 	private readonly SpRingCore<T> _core;
 	private THandler _handler; // mutable struct — calls go through this field so state persists
-	private Task? _loopTask;
 
 	public AsyncSpWorker(THandler handler, int capacity) {
 		_handler = handler;
@@ -44,22 +43,7 @@ public sealed class AsyncSpWorker<T, THandler> : IDisposable, IWorkerQueue
 	/// </summary>
 	public void Start(CancellationToken ct = default) {
 		_core.Start(ct);
-		// Run the consume loop with ExecutionContext flow suppressed. The loop is decoupled
-		// infrastructure: an AsyncLocal / Activity.Current set by the caller of Start must NOT flow
-		// across the queue into the handler (per-item context belongs in the item), and a clean EC keeps
-		// the loop's awaits cheap. ConfigureAwait(false) only drops the SynchronizationContext, not EC.
-		var suppressed = false;
-		if (!ExecutionContext.IsFlowSuppressed()) {
-			ExecutionContext.SuppressFlow();
-			suppressed = true;
-		}
-
-		try {
-			_loopTask = Task.Run(RunLoopAsync);
-		}
-		finally {
-			if (suppressed) ExecutionContext.RestoreFlow();
-		}
+		_core.StartLoop(RunLoopAsync); // EC flow suppressed — see SpRingCore.StartLoop
 	}
 
 	/// <summary>
@@ -119,15 +103,5 @@ public sealed class AsyncSpWorker<T, THandler> : IDisposable, IWorkerQueue
 		}
 	}
 
-	public void Dispose() {
-		_core.SignalStop(); // wake the loop so it exits
-		try {
-			_loopTask?.Wait(1000);
-		}
-		catch {
-			/* ignore */
-		}
-
-		_core.Dispose(); // safe now — the loop has exited
-	}
+	public void Dispose() => _core.Dispose(); // signals stop, joins the loop, then frees the events
 }

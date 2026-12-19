@@ -1,7 +1,6 @@
 namespace Nanov.HighPerformance.Threading.Workers;
 
 using System;
-using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Threading;
 using Nanov.HighPerformance.Threading.Workers.Internal;
@@ -35,9 +34,6 @@ public sealed class CoalescingSpWorker<TKey, TValue, THandler> : IDisposable, IW
 	private readonly SpRingCore<int> _ring; // dirty-cell index queue (FIFO SPSC)
 	private readonly CoalescingKeyMap<TKey, TValue> _map; // producer-private; cells reached by index
 	private THandler _handler; // mutable struct — Coalesce/Handle/OnError/OnCompleted go through this field
-#if DEBUG
-	private int _producing; // DEBUG-only producer overlap guard (whole Dispatch is the transaction)
-#endif
 
 	public CoalescingSpWorker(THandler handler, int capacity, string? threadName = null) {
 		_handler = handler;
@@ -63,7 +59,7 @@ public sealed class CoalescingSpWorker<TKey, TValue, THandler> : IDisposable, IW
 	///   if <see cref="Capacity" /> keys are already dirty (backpressure).
 	/// </summary>
 	public bool Dispatch(TKey key, TValue value) {
-		DebugBeginProduce();
+		_ring.DebugBeginProduce(); // DEBUG-only overlap guard; the whole Dispatch is the transaction
 		try {
 			ref var cell = ref _map.GetOrAddRef(key, out var existing, out var index);
 
@@ -84,7 +80,7 @@ public sealed class CoalescingSpWorker<TKey, TValue, THandler> : IDisposable, IW
 
 			cell.Value = value;
 			Volatile.Write(ref cell.State, Available); // publish (release) before enqueuing the index
-			if (!_ring.TryEnqueue(index)) {
+			if (!_ring.TryEnqueueUnguarded(index)) {
 				Volatile.Write(ref cell.State, Free); // worker not accepting → undo the dirty mark
 				return false;
 			}
@@ -92,7 +88,7 @@ public sealed class CoalescingSpWorker<TKey, TValue, THandler> : IDisposable, IW
 			return true;
 		}
 		finally {
-			DebugEndProduce();
+			_ring.DebugEndProduce();
 		}
 	}
 
@@ -174,21 +170,5 @@ public sealed class CoalescingSpWorker<TKey, TValue, THandler> : IDisposable, IW
 
 			_ring.SetCompletion(ex);
 		}
-	}
-
-	[Conditional("DEBUG")]
-	private void DebugBeginProduce() {
-#if DEBUG
-		if (Interlocked.Exchange(ref _producing, 1) != 0)
-			throw new InvalidOperationException(
-				"Concurrent producer detected — CoalescingSpWorker requires single-producer (non-overlapping) access.");
-#endif
-	}
-
-	[Conditional("DEBUG")]
-	private void DebugEndProduce() {
-#if DEBUG
-		Volatile.Write(ref _producing, 0);
-#endif
 	}
 }
