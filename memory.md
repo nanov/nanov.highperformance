@@ -9,6 +9,68 @@ implication ("so don't…"). If something becomes a permanent rule, move it into
 
 ---
 
+## 2026-12-20 — Multi-producer: MpWorker + ActorDispatcher (M4)
+
+Several producers (consume threads, request handlers) must reach the same actors; cross-producer order
+doesn't matter, per-producer order does, and static hashing is out. Placement in `BalancedActorHost` is
+single-sender by design, so it stays single-threaded: producers hand batches to an `MpWorker`
+(Disruptor multi-producer sequencer), whose thread is the host's only sender (`ActorDispatcher`).
+- **A lock around the host doesn't scale:** each hand-off moves the route table and ring cursors to
+  another core; time under the lock went from ~40 to 70–110 ns/msg with 2–4 producers. The dispatcher
+  thread keeps them on one core.
+- **Dispatcher ceiling ≈ 80 ns/msg (M4)**, set by the host's `Send`. More producers pay off only when
+  their own per-message work exceeds that; with a bare 1 KB allocation they didn't help at all.
+- **MpWorker tuning (Fable pass):** one published mark per claim, consumer follows marks (reads `Tail`
+  only to park; 1-producer single dispatch ~50 → ~10 ns), block copy for batches, flag up only around
+  the park, producer wake gated on `WakeAt`, `SpinWait(32)` after a lost claim CAS (4 producers single
+  ~110 → ~22–26 ns). Batch of 128 now matches `SpWorker` DispatchDeferred+Flush. Rejected: partial
+  claims (slower, breaks contiguous batches), fetch-add claims (faster but a producer would wait while
+  holding a claim), larger default release step (helps batches, hurts single dispatch).
+- Still to measure on Linux/x64.
+
+## 2026-12-20 — Sync waiters: quiet spin phase before the parked flag (SpRingCore)
+
+`WaitForItemSlow` / `WaitForSpaceSlow` raised the parked flag for the whole 200-poll spin, so the other
+side paid an event `Set` per commit/publish (and a flag-line miss per wait) for a waiter that was only
+spinning, and an Eager worker fell into per-item release for a producer that had waited nanoseconds.
+Now: 100 quiet polls (flag down, about 37 µs), then flag up + 100 guard polls + fence + recheck + park.
+The ordering argument is the old one (the guard spin outlasts the committer's store buffer; a timing
+bound, written out in the `SpRingCore` doc), with a 100-poll mask instead of 200.
+- **Measured (M4, load 8–25, interleaved against a copy of the old core, 2 threads, ns/msg, ranges are
+  min–median over 9–11 rounds):** `Dispatch`, trivial handler, ref messages: ring 1024 9.2–20 → 4.6–10,
+  ring 128 9.8–12.7 → 6.3–7.9 (BDN `SpWorker_Dispatch`: 58–61 ms → 34–39 ms per 4.19M). `long`
+  messages 6.4–7.6 → 4.5–6.3. Producer-bound `Dispatch` (207 ns of producer work per message):
+  −10 to −20%. Eager, consumer-bound (207 ns handler, ring 128): 232–277 → 213–236, now level with
+  Batched (213). Deferred + Flush into a 1024 ring: flat. Actor config (ring 128, Batched, step 64,
+  deferred 32 + Flush) with a 207 ns handler: flat (±1%); the hand-off there is about 5 ns of 212.
+- **Known cost:** actor config with a TRIVIAL handler and a free-running sender is about 5% slower
+  (0–11% over 4 × 41 rounds). The old code rechecked the index right after its flag store (a
+  cross-core miss, about 30 ns), which often saved a full poll; a ring of 128 fills or drains inside
+  one 370 ns poll. The producer's short first poll recovers most of it (it was about 15% without).
+- **Poll length is the throughput lever, and it trades against latency.** One `SpinWait(1)` first poll
+  on the consumer: ping-pong latency 375 → 85 ns, but `Dispatch` throughput back to the old numbers
+  (six short polls: 10–70% slower than the old code). Each consumer poll takes the `Tail` line; with a
+  per-item commit, short polls mean runs of one or two. Kept coarse. A latency mode would be a
+  separate, opt-in wait strategy.
+- **Rejected:** `Interlocked.MemoryBarrierProcessWide()` before the park (the rigorous asymmetric
+  Dekker): 8 µs per call idle, 87 µs with 34 threads. A per-commit fence in `CommitTail` (the rigorous
+  symmetric one, would allow the flag up only around the park as in `MpRingCore`): 0.5 ns on the M4,
+  but a locked instruction per `Dispatch` on x64, which this machine cannot measure. Flag raised just
+  before the fence with no guard polls and no producer fence: not caught by any test in 6 runs, and
+  unprovable, so not used.
+- **Follow-up, same day: the fence went in after all.** `CommitTail` and `PublishHead` now run a full
+  fence between the index store and the flag read, so the wake protocol is a strict Dekker pair and no
+  longer rests on the guard spin outlasting a store buffer. Cost: one fence per commit (per item for
+  `Dispatch`, per run for `Flush`). Not yet measured on x64; re-measure there before release.
+- `TryComplete` now has one winner (CAS); before, two concurrent callers could both get true.
+- Known, documented instead of fixed: `TryComplete` from a thread other than the producer can race a
+  `Dispatch` (the item is accepted, then the consumer exits without it). `TryComplete` is a producer
+  call. `MpWorker` closes this with its closed-`Tail` CAS.
+- Eager's bound is now "quiet phase (about 37 µs) + one handler", not "one handler".
+- Tests: `Sync_Idle_Gap_Sweep_No_Lost_Wakeup` / `Sync_Full_Ring_Gap_Sweep_No_Lost_Wakeup` sweep the gap
+  across quiet/guard/park; they are the only tests that fail when the flag is raised after the final
+  recheck.
+
 ## 2026-12-19 — Under load, release rarely: batched release + large release step (actor hosts)
 
 Park/wake diagnostics (`-p:WorkerDiagnostics=true`, `--probe`) showed OS parks ≈ 0: wake churn was

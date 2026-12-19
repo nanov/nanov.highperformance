@@ -168,14 +168,15 @@ can't target a reused object today; MessagePack v4 could). The ring stores refer
 
 With per-record allocation the **consume thread is the bottleneck**: about 110–130 ns per message on an
 M4, with workers 30–60% idle. The hand-off itself costs 5–15% over the actors' own work. One consume
-thread therefore caps the host; feeding it from several (one per partition group) is the next design
-step (section 13).
+thread therefore caps the host. `ActorDispatcher` lifts that cap: any number of producers send batches
+through an `MpWorker` to one dispatcher thread, the host's only sender. The dispatcher places about one
+message per 80 ns, so extra producers help while their own per-message work costs more than that
+(measured: 1 → 4 producers, about 380 → 130 ns/msg with 350 ns of simulated deserialization each).
 
 ### 5.5 Other sources
 
-Direct (gRPC/HTTP) and query input aren't built yet. Under the single-producer rule they can't call
-`Tell` from request threads; they need either their own sender thread or the multi-producer host
-(section 13). The rules from the earlier draft still hold as goals: a stream adapter stops reading the
+Direct (gRPC/HTTP) and query input aren't built yet. Request threads can call `ActorDispatcher.Tell`
+directly; it blocks while the dispatcher's ring is full. The rules from the earlier draft still hold as goals: a stream adapter stops reading the
 next request, so HTTP/2 flow control pushes back; reads get their own budget so they can't starve
 commands. Two query modes remain candidates:
 
@@ -350,7 +351,7 @@ Library rules, not adapter advice:
 | M1 | Workers: deferred publish (`DispatchDeferred` / `Flush`), `OnBatchEnd`, batched release and release step | done |
 | M2 | `ActorHost`: static hashing, Load/Save/Unload lifecycle | done |
 | M3 | `BalancedActorHost`: load-balanced placement, shared slot store, slot reuse | done |
-| M4 | Multi-producer host: several consume threads feeding the same workers | next |
+| M4 | Multi-producer host: `ActorDispatcher` (an `MpWorker` in front of `BalancedActorHost`) | done |
 | M5 | Kafka adapter: the consume loop of section 5.1, offsets, rebalance callbacks | — |
 | M6 | Shards: assign/revoke, shard → worker table, resizing | — |
 | M7 | Pod governor: memory budget, eviction policy | — |

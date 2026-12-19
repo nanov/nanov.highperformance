@@ -10,6 +10,11 @@ public static class Program {
       return;
     }
 
+    if (args is ["--mp", ..]) {
+      MultiProducerProbe.Run(args.Length > 1 ? Array.ConvertAll(args[1..], int.Parse) : null);
+      return;
+    }
+
     BenchmarkSwitcher.FromAssembly(typeof(Program).Assembly).Run(args);
   }
 }
