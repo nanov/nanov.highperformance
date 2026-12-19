@@ -6,6 +6,12 @@ using Nanov.HighPerformance.Threading.Workers;
 using NUnit.Framework;
 
 [TestFixture]
+public class SpWorkerContractTests : DispatchWorkerContractTests {
+	protected override IDispatchRecorder Create(int capacity, Action<int>? hook = null) =>
+		new SpWorkerTests.Rec(capacity, hook: hook);
+}
+
+[TestFixture]
 public class SpWorkerTests {
 	[Test]
 	public void Capacity_Rounds_Up_To_Power_Of_2() {
@@ -16,16 +22,6 @@ public class SpWorkerTests {
 		w.TryComplete();
 		Assert.That(w.Completion.Wait(2000), Is.True);
 		Assert.That(w.Processed, Has.Count.EqualTo(8));
-	}
-
-	[Test]
-	public void Dispatch_Process_InOrder() {
-		using var w = new Rec(16);
-		w.Start();
-		for (var i = 0; i < 100; i++) w.Dispatch(i);
-		w.TryComplete();
-		Assert.That(w.Completion.Wait(2000), Is.True);
-		Assert.That(w.Processed, Is.EqualTo(Enumerable.Range(0, 100)));
 	}
 
 	[Test]
@@ -63,44 +59,11 @@ public class SpWorkerTests {
 	}
 
 	[Test]
-	public void TryComplete_Second_Call_Returns_False() {
-		using var w = new Rec(8);
-		w.Start();
-		Assert.That(w.TryComplete(), Is.True);
-		Assert.That(w.TryComplete(), Is.False);
-		Assert.That(w.Completion.Wait(2000), Is.True);
-	}
-
-	[Test]
-	public void Dispatch_After_Complete_Returns_False() {
-		using var w = new Rec(8);
-		w.Start();
-		w.TryComplete();
-		Assert.That(w.Completion.Wait(2000), Is.True);
-		Assert.That(w.Dispatch(42), Is.False);
-	}
-
-	[Test]
 	public void Dispatch_After_Dispose_Returns_False() {
 		var w = new Rec(8);
 		w.Start();
 		w.Dispose();
 		Assert.That(w.Dispatch(42), Is.False);
-	}
-
-	[Test]
-	public void TryComplete_With_Exception_Faults_Completion() {
-		using var w = new Rec(8);
-		w.Start();
-		w.Dispatch(1);
-		var err = new InvalidOperationException("boom");
-		Assert.That(w.TryComplete(err), Is.True);
-
-		var agg = Assert.Throws<AggregateException>(() => w.Completion.Wait(2000));
-		Assert.That(agg!.InnerException, Is.InstanceOf<InvalidOperationException>());
-
-		Assert.That(w.CompletedWith, Has.Count.EqualTo(1));
-		Assert.That(w.CompletedWith[0], Is.SameAs(err));
 	}
 
 	[Test]
@@ -119,119 +82,6 @@ public class SpWorkerTests {
 		Assert.That(w.Processed, Has.Count.LessThan(100));
 		Assert.That(w.CompletedWith, Has.Count.EqualTo(1));
 		Assert.That(w.CompletedWith[0], Is.InstanceOf<OperationCanceledException>());
-	}
-
-	[Test]
-	public void Handler_Exception_Is_Reported_To_OnError_And_Worker_Continues() {
-		using var w = new Rec(8, hook: i => {
-			if (i == 2) throw new InvalidOperationException("handler failed");
-		});
-		w.Start();
-		for (var i = 0; i < 5; i++) w.Dispatch(i);
-		w.TryComplete();
-		Assert.That(w.Completion.Wait(2000), Is.True);
-		Assert.That(w.Processed, Is.SupersetOf(new[] { 0, 1, 3, 4 }));
-		Assert.That(w.Errors, Has.Count.EqualTo(1));
-		Assert.That(w.Errors[0], Is.InstanceOf<InvalidOperationException>());
-	}
-
-	[Test]
-	public async Task Concurrent_Dispatch_And_Process_Preserves_Order() {
-		using var w = new Rec(16);
-		w.Start();
-
-		const int n = 10_000;
-		// Single writer thread per SPSC contract
-		await Task.Run(() => {
-			for (var i = 0; i < n; i++) w.Dispatch(i);
-		});
-		w.TryComplete();
-		// Stall watchdog: a dropped wakeup plateaus Processed and fails fast, never hangs the run.
-		WorkerTestUtil.AwaitCompletionOrStall(w.Completion, () => CountOf(w), n);
-
-		Assert.That(w.Processed, Is.EqualTo(Enumerable.Range(0, n)));
-	}
-
-	// Regression guard for the edge-triggered signaling (see SpWorker SIGNALING INVARIANT). Tiny
-	// capacity maximizes empty↔non-empty / full↔non-full transitions — the exact boundary the conditional
-	// Set() gates — over many iterations. A dropped wakeup surfaces as a timeout here, not a wrong value.
-	[TestCase(1)]
-	[TestCase(2)]
-	public async Task Edge_Triggered_Signaling_Survives_Boundary_Churn(int capacity) {
-		using var w = new Rec(capacity);
-		w.Start();
-
-		const int n = 50_000;
-		await Task.Run(() => {
-			for (var i = 0; i < n; i++) w.Dispatch(i);
-		});
-		w.TryComplete();
-		// Stall watchdog: fails in ~5s if a wakeup is lost (Processed plateaus), unbounded for a slow-but-live run.
-		WorkerTestUtil.AwaitCompletionOrStall(w.Completion, () => CountOf(w), n);
-
-		Assert.That(w.Processed, Is.EqualTo(Enumerable.Range(0, n)));
-	}
-
-	// Deterministic lost-wakeup guard for the item signal. Unlike the churn stress test (where the consumer
-	// rarely parks under load), this reliably parks the consumer on _itemEvt first, so a dropped
-	// empty→non-empty Set() is ALWAYS caught: the lone Dispatch never gets processed → AwaitProgress fails.
-	[Test]
-	public void Dispatch_Wakes_An_Idle_Parked_Worker() {
-		using var w = new Rec(4);
-		w.Start();
-
-		Thread.Sleep(150); // let the consumer exhaust its spin budget and park on _itemEvt
-		Assert.That(w.Dispatch(1), Is.True);
-		WorkerTestUtil.AwaitProgress(() => CountOf(w), 1);
-
-		Thread.Sleep(150); // worker re-parks (queue drained, empty again)
-		Assert.That(w.Dispatch(2), Is.True);
-		WorkerTestUtil.AwaitProgress(() => CountOf(w), 2);
-
-		w.TryComplete();
-		WorkerTestUtil.AwaitCompletionOrStall(w.Completion, () => CountOf(w), 2);
-		Assert.That(w.Processed, Is.EqualTo(new[] { 1, 2 }));
-	}
-
-	// Forces the producer to block on the space event repeatedly (slow consumer, tiny buffer), exercising
-	// the full→non-full conditional Set(). Every blocked Dispatch must be re-signaled; no hang.
-	[Test]
-	public async Task Blocking_Producer_Is_Always_Re_Signaled_When_Space_Frees() {
-		// 1ms delay on every 10th item keeps the buffer full and the producer parking on _spaceEvt.
-		using var w = new Rec(2, hook: i => { if (i % 10 == 0) Thread.Sleep(1); });
-		w.Start();
-
-		const int n = 2_000;
-		await Task.Run(() => {
-			for (var i = 0; i < n; i++) w.Dispatch(i);
-		});
-		w.TryComplete();
-		WorkerTestUtil.AwaitCompletionOrStall(w.Completion, () => CountOf(w), n);
-
-		Assert.That(w.Processed, Is.EqualTo(Enumerable.Range(0, n)));
-	}
-
-	// "Queue cleaned up on shutdown": Complete called while the buffer is FULL (consumer gated mid-process)
-	// must still drain every committed item and resolve Completion within a bound — no item stranded.
-	[Test]
-	public void Complete_Drains_A_Full_Buffer() {
-		var entered = new ManualResetEventSlim(false);
-		var gate = new ManualResetEventSlim(false);
-		using var w = new Rec(2, hook: i => { if (i == 0) { entered.Set(); gate.Wait(); } });
-		w.Start();
-
-		Assert.That(w.Dispatch(0), Is.True);
-		Assert.That(entered.Wait(2000), Is.True,
-			"consumer must pick up item 0 (head advances) before we fill the ring");
-		// head==1 now; cap=2 ring holds items 1 and 2 → buffer full while the consumer is parked in the hook.
-		Assert.That(w.Dispatch(1), Is.True);
-		Assert.That(w.Dispatch(2), Is.True);
-
-		Assert.That(w.TryComplete(), Is.True);
-		gate.Set();
-		WorkerTestUtil.AwaitCompletionOrStall(w.Completion, () => CountOf(w), 3);
-
-		Assert.That(w.Processed, Is.EqualTo(new[] { 0, 1, 2 }));
 	}
 
 	// Gate the consumer inside item 0's hook while the ring fills to capacity, then release: the
@@ -255,7 +105,7 @@ public class SpWorkerTests {
 
 		gate.Set(); // release: consumer drains 1..15 in a single batch claim
 		w.TryComplete();
-		WorkerTestUtil.AwaitCompletionOrStall(w.Completion, () => CountOf(w), 16);
+		WorkerTestUtil.AwaitCompletionOrStall(w.Completion, () => WorkerTestUtil.CountOf(w.Processed), 16);
 
 		Assert.That(w.Processed, Is.EqualTo(Enumerable.Range(0, 16)));
 	}
@@ -298,18 +148,6 @@ public class SpWorkerTests {
 		public void OnCompleted(Exception? error) { }
 	}
 
-	[Test]
-	public void Dispose_Is_Idempotent() {
-		var w = new Rec(8);
-		w.Start();
-		w.Dispose();
-		Assert.DoesNotThrow(() => w.Dispose());
-	}
-
-	private static int CountOf(Rec w) {
-		lock (w.Processed) return w.Processed.Count;
-	}
-
 	// Shared, observable state the struct handler writes through (the struct is copied into the worker;
 	// the test reads results via this reference).
 	private sealed class RecordingState {
@@ -345,7 +183,7 @@ public class SpWorkerTests {
 	}
 
 	// Thin harness mirroring the old Recording surface so the test bodies stay close to the original.
-	private sealed class Rec : IDisposable {
+	internal sealed class Rec : IDispatchRecorder {
 		private readonly SpWorker<int, RecordingHandler> _worker;
 		private readonly RecordingState _state = new();
 

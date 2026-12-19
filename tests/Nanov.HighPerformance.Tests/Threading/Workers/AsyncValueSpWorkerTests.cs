@@ -1,9 +1,84 @@
 namespace Nanov.HighPerformance.Tests.Threading.Workers;
 
 using System.Linq;
-using System.Runtime.CompilerServices;
 using Nanov.HighPerformance.Threading.Workers;
 using NUnit.Framework;
+
+[TestFixture]
+public class AsyncValueSpWorkerContractTests : PublishWorkerContractTests {
+	protected override IPublishRecorder Create(int capacity) => new AsyncValueSpWorkerTests.Rec(capacity);
+
+	protected override IPublishWorker<Boxed> CreateClearProbeWorker(ClearProbe probe) =>
+		new Adapter<Boxed, AsyncClearProbeHandler>(new(new AsyncClearProbeHandler(probe), 8));
+
+	// Auto-release path (probe.ReleaseEarly = false): the loop's safety-net Release runs Clear.
+	protected override IPublishWorker<Boxed> CreateRefClearingWorker() =>
+		new Adapter<Boxed, AsyncClearProbeHandler>(new(new AsyncClearProbeHandler(new ClearProbe()), 8));
+
+	protected override IPublishWorker<int> CreateStatefulWorker(int[] sink) =>
+		new Adapter<int, AsyncStatefulHandler>(new(new AsyncStatefulHandler(sink), 8));
+
+	private sealed class Adapter<T, THandler>(AsyncValueSpWorker<T, THandler> worker) : IPublishWorker<T>
+		where T : struct
+		where THandler : struct, IAsyncValueWorkerHandler<T> {
+		public Task Completion => worker.Completion;
+
+		public void Start(CancellationToken ct = default) => worker.Start(ct);
+		public PublishScope<T> Publish() => worker.Publish();
+		public bool TryComplete(Exception? exception = null) => worker.TryComplete(exception);
+		public void Dispose() => worker.Dispose();
+	}
+
+	private readonly struct AsyncClearProbeHandler : IAsyncValueWorkerHandler<Boxed> {
+		private readonly ClearProbe _probe;
+		public AsyncClearProbeHandler(ClearProbe probe) => _probe = probe;
+
+		public ValueTask HandleAsync(ref HandleScope<Boxed> scope, CancellationToken cancellationToken) {
+			_ = scope.Event().Ref;
+			if (_probe.ReleaseEarly) scope.Release();
+			return default;
+		}
+
+		// Runs on the single consumer (loop thread), so the plain ++ is race-free.
+		public void Clear(ref Boxed value) {
+			_probe.ClearCount++;
+			if (value.Ref is null) _probe.SawAlreadyCleared = true;
+			value.Ref = null;
+		}
+
+		public void OnError(Exception error) { }
+		public ValueTask OnCompletedAsync(Exception? error) => default;
+	}
+
+	// Mutable struct (NOT readonly) holding value-type state; the int[] sink only reads the final counters
+	// out of OnCompletedAsync — the state under test is _handleCount/_clearCount.
+	private struct AsyncStatefulHandler : IAsyncValueWorkerHandler<int> {
+		private readonly int[] _sink;
+		private int _handleCount;
+		private int _clearCount;
+
+		public AsyncStatefulHandler(int[] sink) {
+			_sink = sink;
+			_handleCount = 0;
+			_clearCount = 0;
+		}
+
+		public ValueTask HandleAsync(ref HandleScope<int> scope, CancellationToken cancellationToken) {
+			_ = scope.Event();
+			_handleCount++;
+			scope.Release();
+			return default;
+		}
+
+		public void Clear(ref int value) => _clearCount++;
+		public void OnError(Exception error) { }
+		public ValueTask OnCompletedAsync(Exception? error) {
+			_sink[0] = _handleCount;
+			_sink[1] = _clearCount;
+			return default;
+		}
+	}
+}
 
 [TestFixture]
 public class AsyncValueSpWorkerTests {
@@ -162,39 +237,9 @@ public class AsyncValueSpWorkerTests {
 		Assert.That(w.Completion.IsCanceled, Is.True);
 	}
 
-	[Test]
-	public void Publish_After_Complete_Returns_Closed_Scope() {
-		using var w = new Rec(4);
-		w.Start();
-		w.TryComplete();
-		Assert.That(w.Completion.Wait(2000), Is.True);
-
-		using var scope = w.Publish();
-		Assert.That(scope.IsOpen, Is.False);
-	}
-
 	// --- Edge-triggered signaling regression guards -------------------------------
 
-	[TestCase(1)]
-	[TestCase(2)]
-	public async Task Edge_Triggered_Signaling_Survives_Boundary_Churn(int capacity) {
-		using var w = new Rec(capacity);
-		w.Start();
-
-		const int n = 50_000;
-		await Task.Run(() => {
-			for (var i = 0; i < n; i++) {
-				using var scope = w.Publish();
-				scope.Event() = i;
-			}
-		});
-		w.TryComplete();
-		WorkerTestUtil.AwaitCompletionOrStall(w.Completion, () => CountOf(w), n);
-
-		Assert.That(w.Processed, Is.EqualTo(Enumerable.Range(0, n)));
-	}
-
-	// Same churn, but every item goes through a truly-async tail so each crosses the ThreadPool async
+	// Like the contract's boundary-churn guard, but every item goes through a truly-async tail so each crosses the ThreadPool async
 	// resume on top of the ring signaling.
 	[Test]
 	public async Task Truly_Async_Boundary_Churn_Survives_The_Pool_Resume() {
@@ -209,29 +254,9 @@ public class AsyncValueSpWorkerTests {
 			}
 		});
 		w.TryComplete();
-		WorkerTestUtil.AwaitCompletionOrStall(w.Completion, () => CountOf(w), n);
+		WorkerTestUtil.AwaitCompletionOrStall(w.Completion, () => WorkerTestUtil.CountOf(w.Processed), n);
 
 		Assert.That(w.Processed.OrderBy(x => x), Is.EqualTo(Enumerable.Range(0, n)));
-	}
-
-	// Deterministic lost-wakeup guard for the async item-signal — reliably parks the consumer on
-	// WaitForItemAsync first, so a dropped empty→non-empty Set() in PublishScope.Dispose is always caught.
-	[Test]
-	public void Publish_Wakes_An_Idle_Parked_Worker() {
-		using var w = new Rec(4);
-		w.Start();
-
-		Thread.Sleep(150); // let the consumer drain and await the async item-signal
-		using (var s = w.Publish()) s.Event() = 1;
-		WorkerTestUtil.AwaitProgress(() => CountOf(w), 1);
-
-		Thread.Sleep(150); // worker re-awaits (queue drained, empty again)
-		using (var s = w.Publish()) s.Event() = 2;
-		WorkerTestUtil.AwaitProgress(() => CountOf(w), 2);
-
-		w.TryComplete();
-		WorkerTestUtil.AwaitCompletionOrStall(w.Completion, () => CountOf(w), 2);
-		Assert.That(w.Processed, Is.EqualTo(new[] { 1, 2 }));
 	}
 
 	[Test]
@@ -248,7 +273,7 @@ public class AsyncValueSpWorkerTests {
 			}
 		});
 		w.TryComplete();
-		WorkerTestUtil.AwaitCompletionOrStall(w.Completion, () => CountOf(w), n);
+		WorkerTestUtil.AwaitCompletionOrStall(w.Completion, () => WorkerTestUtil.CountOf(w.Processed), n);
 
 		Assert.That(w.Processed, Is.EqualTo(Enumerable.Range(0, n)));
 	}
@@ -273,13 +298,9 @@ public class AsyncValueSpWorkerTests {
 
 		Assert.That(w.TryComplete(), Is.True);
 		gate.Set();
-		WorkerTestUtil.AwaitCompletionOrStall(w.Completion, () => CountOf(w), 2);
+		WorkerTestUtil.AwaitCompletionOrStall(w.Completion, () => WorkerTestUtil.CountOf(w.Processed), 2);
 
 		Assert.That(w.Processed, Is.EqualTo(new[] { 0, 1 }));
-	}
-
-	private static int CountOf(Rec w) {
-		lock (w.Processed) return w.Processed.Count;
 	}
 
 	private sealed class RecordingState {
@@ -331,143 +352,7 @@ public class AsyncValueSpWorkerTests {
 		}
 	}
 
-	// --- cleaner spec (handler-driven Clear on the async worker) --------------------------------------
-
-	// Clear runs once per slot at release on the async worker too — on the early-release path (the norm:
-	// the handler frees the slot before returning its ValueTask) AND the loop's auto-release safety net —
-	// and sees a live reference (proving the handler, not a library default-write, clears the slot).
-	[TestCase(true, TestName = "Clear_Runs_On_Early_Release_Async")]
-	[TestCase(false, TestName = "Clear_Runs_On_Auto_Release_Async")]
-	public void Clear_Runs_On_Slot_Release(bool releaseEarly) {
-		var probe = new ClearProbe { ReleaseEarly = releaseEarly };
-		using var w = new AsyncValueSpWorker<Boxed, AsyncClearProbeHandler>(new AsyncClearProbeHandler(probe), 8);
-		w.Start();
-
-		const int n = 5;
-		for (var i = 0; i < n; i++)
-			using (var s = w.Publish())
-				s.Event() = new Boxed { Ref = new object() };
-
-		w.TryComplete();
-		Assert.That(w.Completion.Wait(2000), Is.True);
-
-		Assert.That(probe.ClearCount, Is.EqualTo(n), "Clear must run once per released slot");
-		Assert.That(probe.SawAlreadyCleared, Is.False,
-			"Clear must see the live reference — it (not a library default-write) clears the slot");
-	}
-
-	// Ref-containing slots are cleared so a drained item is collectable (the async ring doesn't pin it).
-	[Test]
-	public void Ref_Containing_Struct_Slots_Are_Cleared_After_Drain_Async() {
-		var w = new AsyncValueSpWorker<Boxed, AsyncClearProbeHandler>(new AsyncClearProbeHandler(new ClearProbe()), 8);
-		w.Start();
-
-		var weak = PublishTransient(w);
-		w.TryComplete();
-		Assert.That(w.Completion.Wait(2000), Is.True);
-
-		GC.Collect();
-		GC.WaitForPendingFinalizers();
-		GC.Collect();
-
-		Assert.That(weak.TryGetTarget(out _), Is.False,
-			"released slot must be cleared so the boxed reference is collectable");
-		GC.KeepAlive(w); // keep the buffer alive: proves the SLOT was cleared, not just the buffer freed
-		w.Dispose();
-	}
-
-	// The async worker also dispatches through its _handler FIELD (never a per-call copy), so a mutable
-	// struct handler's value-type state accumulates across HandleAsync + Clear and is observed by
-	// OnCompletedAsync on the same instance.
-	[Test]
-	public void Handler_Struct_Value_State_Persists_Across_Calls() {
-		var sink = new int[2];
-		using var w = new AsyncValueSpWorker<int, AsyncStatefulHandler>(new AsyncStatefulHandler(sink), 8);
-		w.Start();
-
-		const int n = 7;
-		for (var i = 0; i < n; i++)
-			using (var s = w.Publish())
-				s.Event() = i;
-
-		w.TryComplete();
-		Assert.That(w.Completion.Wait(2000), Is.True);
-
-		Assert.That(sink[0], Is.EqualTo(n),
-			"HandleAsync's value-type counter must accumulate — calls go through the _handler field, not a copy");
-		Assert.That(sink[1], Is.EqualTo(n), "Clear runs once per item on the same handler instance");
-	}
-
-	// Object created + published in a non-inlined frame so the only strong reference is the ring slot.
-	[MethodImpl(MethodImplOptions.NoInlining)]
-	private static WeakReference<object> PublishTransient(AsyncValueSpWorker<Boxed, AsyncClearProbeHandler> w) {
-		var obj = new object();
-		var weak = new WeakReference<object>(obj);
-		using (var s = w.Publish()) s.Event() = new Boxed { Ref = obj };
-		return weak;
-	}
-
-	private struct Boxed {
-		public object? Ref;
-	}
-
-	private sealed class ClearProbe {
-		public int ClearCount;
-		public bool ReleaseEarly;
-		public bool SawAlreadyCleared;
-	}
-
-	private readonly struct AsyncClearProbeHandler : IAsyncValueWorkerHandler<Boxed> {
-		private readonly ClearProbe _probe;
-		public AsyncClearProbeHandler(ClearProbe probe) => _probe = probe;
-
-		public ValueTask HandleAsync(ref HandleScope<Boxed> scope, CancellationToken cancellationToken) {
-			_ = scope.Event().Ref;
-			if (_probe.ReleaseEarly) scope.Release();
-			return default;
-		}
-
-		// Runs on the single consumer (loop thread), so the plain ++ is race-free.
-		public void Clear(ref Boxed value) {
-			_probe.ClearCount++;
-			if (value.Ref is null) _probe.SawAlreadyCleared = true;
-			value.Ref = null;
-		}
-
-		public void OnError(Exception error) { }
-		public ValueTask OnCompletedAsync(Exception? error) => default;
-	}
-
-	// Mutable struct (NOT readonly) holding value-type state; the int[] sink only reads the final counters
-	// out of OnCompletedAsync — the state under test is _handleCount/_clearCount.
-	private struct AsyncStatefulHandler : IAsyncValueWorkerHandler<int> {
-		private readonly int[] _sink;
-		private int _handleCount;
-		private int _clearCount;
-
-		public AsyncStatefulHandler(int[] sink) {
-			_sink = sink;
-			_handleCount = 0;
-			_clearCount = 0;
-		}
-
-		public ValueTask HandleAsync(ref HandleScope<int> scope, CancellationToken cancellationToken) {
-			_ = scope.Event();
-			_handleCount++;
-			scope.Release();
-			return default;
-		}
-
-		public void Clear(ref int value) => _clearCount++;
-		public void OnError(Exception error) { }
-		public ValueTask OnCompletedAsync(Exception? error) {
-			_sink[0] = _handleCount;
-			_sink[1] = _clearCount;
-			return default;
-		}
-	}
-
-	private sealed class Rec : IDisposable {
+	internal sealed class Rec : IPublishRecorder {
 		private readonly AsyncValueSpWorker<int, RecordingHandler> _worker;
 		private readonly RecordingState _state = new();
 

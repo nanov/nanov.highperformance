@@ -67,17 +67,13 @@ public class ConflationSpWorkerTests {
 		public void Dispose() => _worker.Dispose();
 	}
 
-	private static int CountOf(Rec w) {
-		lock (w.Processed) return w.Processed.Count;
-	}
-
 	[Test]
 	public void Distinct_Keys_Process_In_First_Seen_Order() {
 		using var w = new Rec(16);
 		w.Start();
 		for (var i = 0; i < 50; i++) Assert.That(w.Dispatch(i, i * 10), Is.True);
 		w.TryComplete();
-		WorkerTestUtil.AwaitCompletionOrStall(w.Completion, () => CountOf(w), 50);
+		WorkerTestUtil.AwaitCompletionOrStall(w.Completion, () => WorkerTestUtil.CountOf(w.Processed), 50);
 		Assert.That(w.Processed.Select(p => p.Key), Is.EqualTo(Enumerable.Range(0, 50)));
 		Assert.That(w.Processed.All(p => p.Value == p.Key * 10), Is.True);
 	}
@@ -88,7 +84,7 @@ public class ConflationSpWorkerTests {
 		w.Start();
 		for (var i = 0; i < 8; i++) Assert.That(w.Dispatch(i, i), Is.True);
 		w.TryComplete();
-		WorkerTestUtil.AwaitCompletionOrStall(w.Completion, () => CountOf(w), 8);
+		WorkerTestUtil.AwaitCompletionOrStall(w.Completion, () => WorkerTestUtil.CountOf(w.Processed), 8);
 		Assert.That(w.Processed, Has.Count.EqualTo(8));
 	}
 
@@ -117,7 +113,7 @@ public class ConflationSpWorkerTests {
 
 		gate.Set();
 		w.TryComplete();
-		WorkerTestUtil.AwaitCompletionOrStall(w.Completion, () => CountOf(w), 3);
+		WorkerTestUtil.AwaitCompletionOrStall(w.Completion, () => WorkerTestUtil.CountOf(w.Processed), 3);
 
 		// key 1 kept its position (before key 2) and carries the LATEST value 102.
 		Assert.That(w.Processed, Is.EqualTo(new[] { (0, 0), (1, 102), (2, 200) }));
@@ -129,7 +125,7 @@ public class ConflationSpWorkerTests {
 		w.Start();
 		for (var i = 0; i < 40; i++) w.Dispatch(i, i);
 		Assert.That(w.TryComplete(), Is.True);
-		WorkerTestUtil.AwaitCompletionOrStall(w.Completion, () => CountOf(w), 40);
+		WorkerTestUtil.AwaitCompletionOrStall(w.Completion, () => WorkerTestUtil.CountOf(w.Processed), 40);
 		Assert.That(w.Processed, Has.Count.EqualTo(40));
 		Assert.That(w.CompletedWith, Has.Count.EqualTo(1));
 		Assert.That(w.CompletedWith[0], Is.Null);
@@ -152,7 +148,7 @@ public class ConflationSpWorkerTests {
 		w.Start();
 		for (var i = 0; i < 5; i++) w.Dispatch(i, i);
 		w.TryComplete();
-		WorkerTestUtil.AwaitCompletionOrStall(w.Completion, () => CountOf(w), 4);
+		WorkerTestUtil.AwaitCompletionOrStall(w.Completion, () => WorkerTestUtil.CountOf(w.Processed), 4);
 		Assert.That(w.Processed.Select(p => p.Key), Is.SupersetOf(new[] { 0, 1, 3, 4 }));
 		Assert.That(w.Errors, Has.Count.EqualTo(1));
 		Assert.That(w.Errors[0], Is.InstanceOf<InvalidOperationException>());
@@ -189,7 +185,7 @@ public class ConflationSpWorkerTests {
 			for (var i = 0; i < n; i++) w.Dispatch(i, i);
 		});
 		w.TryComplete();
-		WorkerTestUtil.AwaitCompletionOrStall(w.Completion, () => CountOf(w), n);
+		WorkerTestUtil.AwaitCompletionOrStall(w.Completion, () => WorkerTestUtil.CountOf(w.Processed), n);
 		Assert.That(w.Processed.Select(p => p.Key), Is.EqualTo(Enumerable.Range(0, n)));
 		Assert.That(w.Processed.All(p => p.Value == p.Key), Is.True);
 	}
@@ -216,7 +212,7 @@ public class ConflationSpWorkerTests {
 			}
 		});
 		w.TryComplete();
-		WorkerTestUtil.AwaitCompletionOrStall(w.Completion, () => CountOf(w), keys); // at least one per key
+		WorkerTestUtil.AwaitCompletionOrStall(w.Completion, () => WorkerTestUtil.CountOf(w.Processed), keys); // at least one per key
 
 		// For each key, the final delivered value must equal the last value we sent for that key.
 		var lastSeen = new Dictionary<int, int>();
@@ -246,7 +242,7 @@ public class ConflationSpWorkerTests {
 				while (!w.Dispatch(r % keys, r)) { } // fresh Boxed per dispatch (see Rec.Dispatch)
 		});
 		w.TryComplete();
-		WorkerTestUtil.AwaitCompletionOrStall(w.Completion, () => CountOf(w), keys);
+		WorkerTestUtil.AwaitCompletionOrStall(w.Completion, () => WorkerTestUtil.CountOf(w.Processed), keys);
 
 		Assert.That(w.Errors, Is.Empty,
 			"handler saw a null value — the reference-identity null-clear raced a re-dispatch");
@@ -283,7 +279,7 @@ public class ConflationSpWorkerTests {
 		gate.Set();
 		Assert.That(await blocked, Is.True);
 		w.TryComplete();
-		WorkerTestUtil.AwaitCompletionOrStall(w.Completion, () => CountOf(w), 4);
+		WorkerTestUtil.AwaitCompletionOrStall(w.Completion, () => WorkerTestUtil.CountOf(w.Processed), 4);
 
 		// key 1 delivered its latest (100); key 3 eventually delivered.
 		var lastSeen = new Dictionary<int, int>();
@@ -329,7 +325,7 @@ public class ConflationSpWorkerTests {
 		Assert.That(await parked, Is.False, "a dispatch racing soft-complete must be rejected, not stranded");
 
 		gate.Set();
-		WorkerTestUtil.AwaitCompletionOrStall(w.Completion, () => CountOf(w), 3);
+		WorkerTestUtil.AwaitCompletionOrStall(w.Completion, () => WorkerTestUtil.CountOf(w.Processed), 3);
 		// Keys 0, 1, 2 delivered; key 3 was rejected (never enqueued) so it is not delivered — no stranded item.
 		Assert.That(w.Processed.Select(p => p.Key), Is.EqualTo(new[] { 0, 1, 2 }));
 	}
@@ -341,12 +337,12 @@ public class ConflationSpWorkerTests {
 		w.Start();
 		Thread.Sleep(150); // exhaust spin budget, park on _itemEvt
 		Assert.That(w.Dispatch(1, 10), Is.True);
-		WorkerTestUtil.AwaitProgress(() => CountOf(w), 1);
+		WorkerTestUtil.AwaitProgress(() => WorkerTestUtil.CountOf(w.Processed), 1);
 		Thread.Sleep(150);
 		Assert.That(w.Dispatch(2, 20), Is.True);
-		WorkerTestUtil.AwaitProgress(() => CountOf(w), 2);
+		WorkerTestUtil.AwaitProgress(() => WorkerTestUtil.CountOf(w.Processed), 2);
 		w.TryComplete();
-		WorkerTestUtil.AwaitCompletionOrStall(w.Completion, () => CountOf(w), 2);
+		WorkerTestUtil.AwaitCompletionOrStall(w.Completion, () => WorkerTestUtil.CountOf(w.Processed), 2);
 		Assert.That(w.Processed, Is.EqualTo(new[] { (1, 10), (2, 20) }));
 	}
 
@@ -362,7 +358,7 @@ public class ConflationSpWorkerTests {
 			for (var i = 0; i < n; i++) w.Dispatch(i, i);
 		});
 		w.TryComplete();
-		WorkerTestUtil.AwaitCompletionOrStall(w.Completion, () => CountOf(w), n);
+		WorkerTestUtil.AwaitCompletionOrStall(w.Completion, () => WorkerTestUtil.CountOf(w.Processed), n);
 		Assert.That(w.Processed, Has.Count.EqualTo(n));
 		Assert.That(w.Processed.Select(p => p.Key), Is.EqualTo(Enumerable.Range(0, n)));
 	}

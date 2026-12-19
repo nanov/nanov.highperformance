@@ -33,6 +33,11 @@ internal static class WorkerTestUtil {
 		completion.GetAwaiter().GetResult(); // re-throw if the worker faulted/cancelled
 	}
 
+	/// <summary>Item count of a handler-written list, read under the same lock the handler appends with.</summary>
+	public static int CountOf<T>(List<T> processed) {
+		lock (processed) return processed.Count;
+	}
+
 	/// <summary>
 	///   Block until <paramref name="progress" /> reaches <paramref name="target" />, throwing if it doesn't
 	///   within <paramref name="timeout" />. Used by the deterministic "wake a parked worker" guards: a lost
