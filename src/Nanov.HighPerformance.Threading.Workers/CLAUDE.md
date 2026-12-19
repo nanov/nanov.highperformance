@@ -55,10 +55,17 @@ full write-up lives in the `SpRingCore<T>` XML doc. The regression net is
 
 The four FIFO workers release slots in batches: the drain loop keeps a LOCAL head cursor and
 publishes (`PublishHead`, absolute value) every `_flushThreshold` items
-(`max(1, min(32, capacity/4))`), at every run boundary, and IMMEDIATELY when `ProducerParked` is
-up (checked per item — warm line). Slots are still copied out / cleared per item (`TryTake` /
+(`max(1, min(32, capacity/4))`, or the release step set via `SpWorker(releaseEvery:)`), at every run
+boundary, and — with `ProducerRelease.Eager` (default) — IMMEDIATELY when `ProducerParked` is up
+(checked per item — warm line). `ProducerRelease.Batched` drops that per-item release: a parked
+producer is woken by the next normal flush (`PublishHead` still reads the flag, so the protocol is
+unchanged; only the bound coarsens to one release step). The actor hosts use Batched + step
+capacity/2 (see `memory.md`). Slots are still copied out / cleared per item (`TryTake` /
 `ReleaseDeferred`). Rules that keep this safe — don't break them:
 
+- **Producer backlog (`SpWorker(overflow:)`, opt-in):** producer-private, pumped only on producer
+  calls. FIFO holds because every `_p.CachedHead` refresh is followed by a pump (asserted in
+  `TryEnqueueDeferred`). Regression net: `ProducerBacklogTests`.
 - **Flush at every run boundary, before every re-claim/park.** An empty ring must imply everything
   is published, or producer and consumer deadlock on stale state. `TryClaimRun` /
   `WaitForItemAsync` are only ever reached with the batch flushed.
@@ -83,7 +90,8 @@ Regression net: `BatchedReleaseTests` (+ `SignalingStressTests` for the park chu
   can't derive from an internal base (CS0060), and we deliberately keep the cores internal. Public
   surface: the six workers (the four FIFO + `ConflationSpWorker` + `CoalescingSpWorker`), their handler
   interfaces (the four `IWorkerHandler` + `IConflationWorkerHandler` + `ICoalescingWorkerHandler`),
-  `PublishScope<T>`, `HandleScope<T>`, `IWorkerQueue`. Keep it tight.
+  `PublishScope<T>`, `HandleScope<T>`, `IWorkerQueue`, `ProducerRelease` (+ `RingDiagnostics`, only
+  in `WORKER_DIAGNOSTICS` builds). Keep it tight.
 - **Devirtualized struct handlers.** Workers are `…<T, THandler> where THandler : struct,
   I…Handler<T>`. Per-item `Handle`/`OnError`/`OnCompleted` go through the struct field so the JIT
   inlines them. Never store the handler as an interface reference or call it virtually.
@@ -98,10 +106,10 @@ Regression net: `BatchedReleaseTests` (+ `SignalingStressTests` for the park chu
   generic types can't have `[StructLayout(LayoutKind.Explicit)]`. Don't fold the indices back into
   plain adjacent fields. (Local laptop benchmarks were too noisy — error > mean — to quantify the
   win; it's the standard Disruptor technique, correct and harmless, kept on that basis.)
-- **Producer-cached gating sequence.** `TryReserve` checks fullness against `_cachedHead` (a
+- **Producer-cached gating sequence.** `TryReserve` checks fullness against `_p.CachedHead` (a
   producer-private lower bound on the consumer's `Head`) and only re-reads the real `_idx.Head` — one
-  cross-core acquire — when the cache says "full"; `WaitForSpaceSlow` refreshes `_cachedHead` on exit.
-  `Head` only advances, so `_cachedHead ≤ Head` always — it can only over-estimate fullness
+  cross-core acquire — when the cache says "full"; `WaitForSpaceSlow` refreshes `_p.CachedHead` on exit.
+  `Head` only advances, so `_p.CachedHead ≤ Head` always — it can only over-estimate fullness
   (conservative, never overwrites a live slot). Producer-only field ⇒ no synchronization. This is the
   LMAX gating-sequence technique and the producer-side mirror of the consumer's per-run `Tail` batch
   in `TryClaimRun`; it removes the per-enqueue read of the consumer's line while the ring isn't full.

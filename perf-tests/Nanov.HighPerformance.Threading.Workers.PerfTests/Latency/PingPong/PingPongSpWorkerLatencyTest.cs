@@ -81,6 +81,7 @@ public sealed class PingPongSpWorkerLatencyTest : ILatencyTest {
 
 	// Consumer of the ping worker: echoes each value into the pong worker.
 	private readonly struct Ponger : IWorkerHandler<long> {
+		public void OnBatchEnd() { }
 		private readonly Loop _loop;
 		public Ponger(Loop loop) => _loop = loop;
 
@@ -100,6 +101,7 @@ public sealed class PingPongSpWorkerLatencyTest : ILatencyTest {
 
 	// Consumer of the pong worker: records the round-trip and sends the next ping (or signals done).
 	private readonly struct Pinger : IWorkerHandler<long> {
+		public void OnBatchEnd() { }
 		private readonly Loop _loop;
 		public Pinger(Loop loop) => _loop = loop;
 

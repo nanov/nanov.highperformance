@@ -17,6 +17,16 @@ public interface IWorkerHandler<in T> {
 	void Handle(T item);
 
 	/// <summary>
+	///   Invoked on the worker thread after the last item of each run: the worker has handled everything that
+	///   was available when it last looked and is about to look again (and wait, if nothing new arrived).
+	///   The place for a stage to flush what it batched downstream (e.g. <c>Flush()</c> after
+	///   <c>DispatchDeferred</c>): every handled item is followed by a batch end before the worker waits, so
+	///   nothing is stranded. Leave empty if not needed; the call inlines away. Exceptions go to
+	///   <see cref="OnError" />.
+	/// </summary>
+	void OnBatchEnd();
+
+	/// <summary>
 	///   Invoked when <see cref="Handle" /> throws. Always synchronous. The worker swallows the
 	///   exception after this returns and continues with the next item.
 	/// </summary>

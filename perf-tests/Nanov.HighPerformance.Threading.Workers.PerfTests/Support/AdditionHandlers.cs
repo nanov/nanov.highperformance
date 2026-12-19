@@ -12,6 +12,7 @@ using System.Threading.Tasks;
 
 /// <summary>Copy-based sync handler: sums <see cref="long" /> items.</summary>
 public struct AdditionWorkerHandler : IWorkerHandler<long> {
+	public void OnBatchEnd() { }
 	private readonly Accumulator _acc;
 	private readonly int? _consumerCpu;
 

@@ -18,6 +18,7 @@ public class BatchedReleaseTests {
 	}
 
 	private readonly struct HookHandler : IWorkerHandler<int> {
+		public void OnBatchEnd() { }
 		private readonly HookState _state;
 
 		public HookHandler(HookState state) => _state = state;
@@ -67,6 +68,44 @@ public class BatchedReleaseTests {
 		w.TryComplete();
 		WorkerTestUtil.AwaitCompletionOrStall(w.Completion, () => Volatile.Read(ref state.Processed), 18);
 		Assert.That(Volatile.Read(ref state.Processed), Is.EqualTo(18));
+	}
+
+	// Batched release: a producer parked on a full ring is NOT released per item — it waits for the
+	// worker's normal flush (every 4 items here, or the run end) — but it is always released. Gate the
+	// handler on item 0 with the ring full: freeing item 0 alone does not unblock the producer; the
+	// batch flush a few items later does.
+	[Test]
+	public void Batched_Release_Frees_A_Parked_Producer_At_The_Next_Flush() {
+		var entered = new ManualResetEventSlim(false);
+		var gate = new ManualResetEventSlim(false);
+		var state = new HookState {
+			Hook = i => {
+				if (i != 0) return;
+				entered.Set();
+				gate.Wait();
+			}
+		};
+		using var w = new SpWorker<int, HookHandler>(new HookHandler(state), 16, release: ProducerRelease.Batched);
+		w.Start();
+
+		Assert.That(w.Dispatch(0), Is.True);
+		Assert.That(entered.Wait(2000), Is.True);
+		for (var i = 1; i <= 15; i++) Assert.That(w.Dispatch(i), Is.True); // ring now full (Head unpublished)
+
+		var blocked = Task.Run(() => {
+			for (var i = 16; i < 100; i++)
+				if (!w.Dispatch(i)) return false;
+			return true;
+		});
+		Assert.That(blocked.Wait(50), Is.False, "producer should be parked on the full ring");
+
+		gate.Set();
+		Assert.That(blocked.Wait(5000), Is.True, "the next batch flush must release the producer");
+		Assert.That(blocked.Result, Is.True);
+
+		w.TryComplete();
+		WorkerTestUtil.AwaitCompletionOrStall(w.Completion, () => Volatile.Read(ref state.Processed), 100);
+		Assert.That(Volatile.Read(ref state.Processed), Is.EqualTo(100));
 	}
 
 	// Soft-complete fired while the consumer is mid-run (intermittent stalls keep releases batched)

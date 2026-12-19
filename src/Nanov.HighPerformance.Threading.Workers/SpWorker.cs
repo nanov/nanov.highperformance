@@ -21,9 +21,30 @@ public sealed class SpWorker<T, THandler> : IDisposable, IWorkerQueue
 	private readonly SpRingCore<T> _core;
 	private THandler _handler; // mutable struct — calls go through this field so state persists
 
-	public SpWorker(THandler handler, int capacity, string? threadName = null) {
+	/// <param name="handler">The struct handler; copied into the worker.</param>
+	/// <param name="capacity">Ring capacity (rounded up to a power of two).</param>
+	/// <param name="threadName">Name of the worker thread.</param>
+	/// <param name="release">How the worker frees slots for a producer waiting on a full ring.</param>
+	/// <param name="releaseEvery">
+	///   Worker-side release step: publish freed slots every this-many items, and at every run end
+	///   (0 = default, <c>max(1, min(32, capacity / 4))</c>). Larger steps mean fewer cross-core writes;
+	///   a producer on a full ring then sees space in larger, rarer chunks.
+	/// </param>
+	/// <param name="overflow">
+	///   Producer-side backlog for <see cref="DispatchDeferred" />, in items (0 = none): when the ring is
+	///   full, items queue here instead of blocking, and move into the ring as one batch once it has room.
+	///   Only a full backlog blocks. The backlog drains only on the producer's calls (<see cref="Flush" />,
+	///   later dispatches), so with it the producer must keep calling <see cref="Flush" /> until
+	///   <see cref="Backlogged" /> is 0, or end with <see cref="FlushAll" />.
+	/// </param>
+	public SpWorker(THandler handler, int capacity, string? threadName = null,
+		ProducerRelease release = ProducerRelease.Eager, int overflow = 0, int releaseEvery = 0) {
 		_handler = handler;
-		_core = new SpRingCore<T>(capacity, threadName ?? $"SpWorker<{typeof(T).Name}>", RunLoop);
+		_core = new SpRingCore<T>(capacity, threadName ?? $"SpWorker<{typeof(T).Name}>", RunLoop) {
+			BatchedRelease = release == ProducerRelease.Batched
+		};
+		if (overflow > 0) _core.EnableOverflow(overflow);
+		_core.SetReleaseStep(releaseEvery);
 	}
 
 	/// <summary>Completes when the worker has drained and exited (after TryComplete() or Dispose()).</summary>
@@ -58,6 +79,39 @@ public sealed class SpWorker<T, THandler> : IDisposable, IWorkerQueue
 	[MethodImpl(MethodImplOptions.AggressiveInlining)]
 	public bool Dispatch(T item) => _core.TryEnqueue(item);
 
+	/// <summary>
+	///   Enqueue an item WITHOUT publishing it yet. Staged items become visible to the worker together, as
+	///   one run, on <see cref="Flush" /> — so the worker drains them in one claim and one wake instead of
+	///   one per item. They are also published automatically once <c>max(1, min(32, capacity / 4))</c> have
+	///   accumulated, before the producer blocks on a full ring, and before a plain <see cref="Dispatch" />.
+	///   Call <see cref="Flush" /> at the end of each batch (e.g. after each bounded poll); until then up to
+	///   that many items can sit unpublished. Same single-producer contract and blocking back-pressure as
+	///   <see cref="Dispatch" />. Returns false if the worker has been completed or disposed.
+	/// </summary>
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
+	public bool DispatchDeferred(T item) => _core.TryEnqueueDeferred(item);
+
+	/// <summary>
+	///   Publish every item staged by <see cref="DispatchDeferred" />, as one run. A no-op if nothing is
+	///   staged. Call it on the producer thread, and before <see cref="TryComplete" />: staged items are not
+	///   part of the drain until they are published.
+	/// </summary>
+	public void Flush() => _core.Flush();
+
+	/// <summary>
+	///   Like <see cref="Flush" />, but blocks until the whole backlog is in the ring. Producer thread only.
+	///   False if the worker stopped accepting meanwhile.
+	/// </summary>
+	public bool FlushAll() => _core.FlushAll();
+
+	/// <summary>Items waiting in the producer backlog (not yet in the ring). Producer thread only.</summary>
+	public int Backlogged => _core.Backlogged;
+
+#if WORKER_DIAGNOSTICS
+	/// <summary>Diagnostic builds only: this worker's ring wait / park / wake counters.</summary>
+	public RingDiagnostics Diagnostics => _core.Diagnostics;
+#endif
+
 	private void RunLoop() {
 		try {
 			// Claim the whole available run, drain it item-by-item, batching the Head publishes: each
@@ -86,6 +140,15 @@ public sealed class SpWorker<T, THandler> : IDisposable, IWorkerQueue
 				}
 
 				if (pending > 0) _core.PublishHead(head);
+
+				// End of run, before the next claim (and so before any wait): a stage that batched
+				// downstream flushes here, so nothing it staged is stranded while this worker is idle.
+				try {
+					_handler.OnBatchEnd();
+				}
+				catch (Exception ex) {
+					_handler.OnError(ex);
+				}
 			}
 		}
 		finally {

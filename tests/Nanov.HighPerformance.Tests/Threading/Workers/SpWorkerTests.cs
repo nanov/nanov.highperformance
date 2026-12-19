@@ -135,6 +135,127 @@ public class SpWorkerTests {
 
 	// Object created and dispatched in a non-inlined frame so the only strong reference is the ring slot.
 	[MethodImpl(MethodImplOptions.NoInlining)]
+	// --- end of batch ------------------------------------------------------------------------------
+
+	// Items queued before Start form one run: one OnBatchEnd, after all of them.
+	[Test]
+	public void OnBatchEnd_Fires_Once_After_A_Run() {
+		using var w = new Rec(16);
+		for (var i = 0; i < 5; i++) w.Dispatch(i);
+		w.Start();
+		WorkerTestUtil.AwaitProgress(() => WorkerTestUtil.CountOf(w.BatchEnds), 1);
+		Assert.That(w.BatchEnds[0], Is.EqualTo(5), "one batch end, after the whole run");
+		w.TryComplete();
+		Assert.That(w.Completion.Wait(2000), Is.True);
+	}
+
+	// Every handled item is followed by a batch end before the worker waits again: the last batch end
+	// always covers the last item, so a stage that flushes downstream on OnBatchEnd never strands anything.
+	[Test]
+	public void OnBatchEnd_Follows_The_Last_Item_Before_The_Worker_Waits() {
+		using var w = new Rec(4);
+		w.Start();
+		for (var round = 1; round <= 3; round++) {
+			for (var i = 0; i < 3; i++) w.Dispatch(i);
+			var expected = round * 3;
+			WorkerTestUtil.AwaitProgress(() => {
+				lock (w.BatchEnds) return w.BatchEnds.Count == 0 ? 0 : w.BatchEnds[^1];
+			}, expected);
+			Thread.Sleep(20); // let the worker go idle between rounds
+		}
+
+		w.TryComplete();
+		Assert.That(w.Completion.Wait(2000), Is.True);
+		Assert.That(w.BatchEnds[^1], Is.EqualTo(9));
+	}
+
+	// --- deferred publishing (DispatchDeferred + Flush) ---------------------------------------------
+
+	[Test]
+	public void Deferred_Items_Are_Not_Visible_Until_Flush() {
+		using var w = new Rec(1024); // auto-publish threshold 32
+		w.Start();
+		for (var i = 0; i < 5; i++) Assert.That(w.DispatchDeferred(i), Is.True);
+		Thread.Sleep(100);
+		Assert.That(WorkerTestUtil.CountOf(w.Processed), Is.Zero, "staged, not yet published");
+
+		w.Flush();
+		WorkerTestUtil.AwaitProgress(() => WorkerTestUtil.CountOf(w.Processed), 5);
+		Assert.That(w.Processed, Is.EqualTo(new[] { 0, 1, 2, 3, 4 }));
+		w.TryComplete();
+		Assert.That(w.Completion.Wait(2000), Is.True);
+	}
+
+	[Test]
+	public void Deferred_Items_Auto_Publish_At_The_Threshold() {
+		using var w = new Rec(16); // threshold = capacity / 4 = 4
+		w.Start();
+		for (var i = 0; i < 4; i++) w.DispatchDeferred(i);
+		WorkerTestUtil.AwaitProgress(() => WorkerTestUtil.CountOf(w.Processed), 4); // no Flush
+		Assert.That(w.Processed, Is.EqualTo(new[] { 0, 1, 2, 3 }));
+		w.TryComplete();
+		Assert.That(w.Completion.Wait(2000), Is.True);
+	}
+
+	// A plain Dispatch after staged items publishes them first: nothing is overwritten or reordered.
+	[Test]
+	public void Dispatch_After_Deferred_Publishes_Staged_Items_First() {
+		using var w = new Rec(1024);
+		w.Start();
+		w.DispatchDeferred(1);
+		w.DispatchDeferred(2);
+		w.Dispatch(3);
+		WorkerTestUtil.AwaitProgress(() => WorkerTestUtil.CountOf(w.Processed), 3);
+		Assert.That(w.Processed, Is.EqualTo(new[] { 1, 2, 3 }));
+		w.TryComplete();
+		Assert.That(w.Completion.Wait(2000), Is.True);
+	}
+
+	// Staged items count against capacity; on a full ring the producer publishes what it staged before it
+	// blocks (Disruptor's rule), so the consumer can always make progress. Tiny rings maximize full/empty
+	// churn; a lost wakeup or a stranded staged item shows up as a stall.
+	[TestCase(2)]
+	[TestCase(8)]
+	[TestCase(64)]
+	public async Task Deferred_Churn_On_Small_Rings_Delivers_Everything_In_Order(int capacity) {
+		using var w = new Rec(capacity, hook: i => { if (i % 1000 == 0) Thread.Sleep(1); });
+		w.Start();
+
+		const int n = 50_000;
+		await Task.Run(() => {
+			for (var i = 0; i < n; i++) {
+				w.DispatchDeferred(i);
+				if (i % 100 == 99) w.Flush(); // a bounded "poll batch"
+			}
+
+			w.Flush();
+		});
+		w.TryComplete();
+		WorkerTestUtil.AwaitCompletionOrStall(w.Completion, () => WorkerTestUtil.CountOf(w.Processed), n);
+		Assert.That(w.Processed, Is.EqualTo(Enumerable.Range(0, n)));
+	}
+
+	[Test]
+	public void Flush_With_Nothing_Staged_Is_A_No_Op() {
+		using var w = new Rec(8);
+		w.Start();
+		w.Flush();
+		w.Dispatch(1);
+		w.Flush();
+		w.TryComplete();
+		Assert.That(w.Completion.Wait(2000), Is.True);
+		Assert.That(w.Processed, Is.EqualTo(new[] { 1 }));
+	}
+
+	[Test]
+	public void DispatchDeferred_After_Complete_Returns_False() {
+		using var w = new Rec(8);
+		w.Start();
+		w.TryComplete();
+		Assert.That(w.Completion.Wait(2000), Is.True);
+		Assert.That(w.DispatchDeferred(1), Is.False);
+	}
+
 	private static WeakReference<object> DispatchTransient(SpWorker<object, NoopObjHandler> w) {
 		var obj = new object();
 		var weak = new WeakReference<object>(obj);
@@ -143,6 +264,7 @@ public class SpWorkerTests {
 	}
 
 	private readonly struct NoopObjHandler : IWorkerHandler<object> {
+		public void OnBatchEnd() { }
 		public void Handle(object item) { }
 		public void OnError(Exception error) { }
 		public void OnCompleted(Exception? error) { }
@@ -154,6 +276,7 @@ public class SpWorkerTests {
 		public readonly List<Exception?> CompletedWith = new();
 		public readonly List<Exception> Errors = new();
 		public readonly List<int> Processed = new();
+		public readonly List<int> BatchEnds = new(); // Processed.Count at each OnBatchEnd
 	}
 
 	private readonly struct RecordingHandler : IWorkerHandler<int> {
@@ -173,6 +296,12 @@ public class SpWorkerTests {
 			lock (_state.Processed) _state.Processed.Add(item);
 		}
 
+		public void OnBatchEnd() {
+			int processed;
+			lock (_state.Processed) processed = _state.Processed.Count;
+			lock (_state.BatchEnds) _state.BatchEnds.Add(processed);
+		}
+
 		public void OnError(Exception error) {
 			lock (_state.Errors) _state.Errors.Add(error);
 		}
@@ -190,6 +319,7 @@ public class SpWorkerTests {
 		public Rec(int capacity, TimeSpan processDelay = default, Action<int>? hook = null) =>
 			_worker = new SpWorker<int, RecordingHandler>(new RecordingHandler(_state, processDelay, hook), capacity);
 
+		public List<int> BatchEnds => _state.BatchEnds;
 		public List<int> Processed => _state.Processed;
 		public List<Exception?> CompletedWith => _state.CompletedWith;
 		public List<Exception> Errors => _state.Errors;
@@ -197,6 +327,8 @@ public class SpWorkerTests {
 
 		public void Start(CancellationToken ct = default) => _worker.Start(ct);
 		public bool Dispatch(int item) => _worker.Dispatch(item);
+		public bool DispatchDeferred(int item) => _worker.DispatchDeferred(item);
+		public void Flush() => _worker.Flush();
 		public bool TryComplete(Exception? exception = null) => _worker.TryComplete(exception);
 		public void Dispose() => _worker.Dispose();
 	}

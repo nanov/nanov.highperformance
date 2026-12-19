@@ -22,6 +22,7 @@ public class SignalingStressTests {
 	}
 
 	private readonly struct CountingHandler : IWorkerHandler<int> {
+		public void OnBatchEnd() { }
 		private readonly CountState _state;
 		private readonly int _sleepEvery;
 
@@ -57,11 +58,14 @@ public class SignalingStressTests {
 		public ValueTask OnCompletedAsync(Exception? error) => default;
 	}
 
-	[TestCase(1)]
-	[TestCase(2)]
-	public void Sync_Churn_1M_Items_No_Lost_Wakeup(int capacity) {
+	[TestCase(1, ProducerRelease.Eager)]
+	[TestCase(2, ProducerRelease.Eager)]
+	[TestCase(1, ProducerRelease.Batched)]
+	[TestCase(2, ProducerRelease.Batched)]
+	[TestCase(64, ProducerRelease.Batched)]
+	public void Sync_Churn_1M_Items_No_Lost_Wakeup(int capacity, ProducerRelease release) {
 		var state = new CountState();
-		using var w = new SpWorker<int, CountingHandler>(new CountingHandler(state), capacity);
+		using var w = new SpWorker<int, CountingHandler>(new CountingHandler(state), capacity, release: release);
 		w.Start();
 
 		const int n = 1_000_000;
@@ -82,11 +86,15 @@ public class SignalingStressTests {
 
 	// An intermittent 1ms handler stall at tiny capacity keeps the ring full, so most dispatches cross
 	// the full→non-full boundary — hammering the producer park + space-signal path specifically.
-	[TestCase(1)]
-	[TestCase(2)]
-	public void Sync_Blocked_Producer_Churn_No_Lost_Wakeup(int capacity) {
+	[TestCase(1, ProducerRelease.Eager)]
+	[TestCase(2, ProducerRelease.Eager)]
+	[TestCase(1, ProducerRelease.Batched)]
+	[TestCase(2, ProducerRelease.Batched)]
+	[TestCase(64, ProducerRelease.Batched)]
+	public void Sync_Blocked_Producer_Churn_No_Lost_Wakeup(int capacity, ProducerRelease release) {
 		var state = new CountState();
-		using var w = new SpWorker<int, CountingHandler>(new CountingHandler(state, sleepEvery: 1024), capacity);
+		using var w = new SpWorker<int, CountingHandler>(new CountingHandler(state, sleepEvery: 1024), capacity,
+			release: release);
 		w.Start();
 
 		const int n = 200_000;

@@ -90,6 +90,7 @@ The async variants use `ValueTask HandleAsync(T, CancellationToken)` and
 ```csharp
 readonly struct PrintHandler : IWorkerHandler<int> {
   public void Handle(int item) => Console.WriteLine(item);
+  public void OnBatchEnd() { } // end of each run, e.g. to flush a downstream stage
   public void OnError(Exception e) { /* log */ }
   public void OnCompleted(Exception? e) { }
 }
@@ -103,6 +104,32 @@ for (var i = 0; i < 1000; i++)
 worker.TryComplete();          // no more items; drain then exit
 await worker.Completion;       // resolves when drained (or faults / cancels)
 ```
+
+### Batching and back-pressure (`SpWorker`)
+
+`Dispatch` publishes every item on its own. A producer that reads its input in batches (a Kafka poll,
+a socket read) should stage items and publish once per batch:
+
+```csharp
+foreach (var record in batch)
+  worker.DispatchDeferred(record); // staged; auto-published every min(32, capacity/4) items
+worker.Flush();                     // end of batch: one publish, one wake
+```
+
+`Flush` is required at the end of every batch: staged items are invisible to the worker until then.
+A plain `Dispatch` publishes staged items first, so order holds.
+
+Constructor options that tune the worker side for throughput:
+
+| Option | Default | Effect |
+| --- | --- | --- |
+| `release` | `ProducerRelease.Eager` | `Eager` frees slots after every item while the producer waits on a full ring, so its wait is one handler long. `Batched` frees them only at the normal pace, so a saturated producer and worker exchange slots in chunks instead of one at a time. |
+| `releaseEvery` | `min(32, capacity/4)` | How many items the worker handles between publishing freed slots (it always publishes at the end of a run). Larger steps mean fewer cross-core writes. |
+| `overflow` | `0` (off) | A producer-side backlog: a full ring queues `DispatchDeferred` items there instead of blocking, and only a full backlog blocks. It drains on the producer's calls, so keep calling `Flush` (or `FlushAll`, which blocks until the backlog is in the ring). |
+
+For a saturated pipeline, `Batched` with a large `releaseEvery` (about half the capacity) measured up to
+2× faster than the defaults at 8 workers. The defaults favor a producer that waits as little as
+possible.
 
 ### Usage — zero-copy scope (value)
 
@@ -162,8 +189,9 @@ All workers implement `IWorkerQueue` — `QueuedApprox` (≈ `Tail − Head`, lo
 - Devirtualized struct handlers; the producer/consumer fast paths are inlined, the cold parking
   loops are not (fast/slow split).
 - Composition over an internal `SpRingCore<T>` — the cores are not part of the public API; only the
-  six workers, their handler interfaces, `PublishScope<T>`/`HandleScope<T>`, and `IWorkerQueue`
-  are public.
+  six workers, their handler interfaces, `PublishScope<T>`/`HandleScope<T>`, `IWorkerQueue` and
+  `ProducerRelease` are public (plus `RingDiagnostics` in `-p:WorkerDiagnostics=true` builds: wait,
+  park and wake counters per ring, compiled out of normal builds).
 
 ---
 
