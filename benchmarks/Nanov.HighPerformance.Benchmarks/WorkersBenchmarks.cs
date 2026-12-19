@@ -1,6 +1,7 @@
 namespace Nanov.HighPerformance.Benchmarks;
 
 using System;
+using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Channels;
@@ -168,23 +169,48 @@ public readonly struct AsyncScopeSumHandler : IAsyncValueWorkerHandler<ValueMsg>
 //  Benchmark groups (separate classes so each gets its own Channel baseline / ratio).
 // ================================================================================================
 
-/// <summary>Value (struct) item, SYNC handler: Channel vs copy <see cref="SpWorker{T, THandler}" /> vs zero-copy <see cref="ValueSpWorker{T, THandler}" />.</summary>
-[MemoryDiagnoser]
-public class SyncValueBenchmarks {
-	private static readonly ValueMsg Msg = new() { Key = 1, Value = 2, Timestamp = 3, Flags = 4 };
+/// <summary>
+///   Shared parameters, payloads and cold-path setup for the worker groups. BenchmarkDotNet picks up
+///   the inherited <c>[Params]</c> / <c>[ParamsSource]</c> fields.
+/// </summary>
+public abstract class WorkersBenchmarkBase {
+	protected static readonly ValueMsg Msg = new() { Key = 1, Value = 2, Timestamp = 3, Flags = 4 };
+	protected static readonly RefMsg Ref = new() { Key = 1, Value = 2, Timestamp = 3, Flags = 4 };
 
-	[Params(24)]
+	[ParamsSource(nameof(Capacities), Priority = -1)]
 	public int Capacity;
 
 	[Params(10_000)]
 	public int ItemCount;
 
-	[Benchmark(Baseline = true)]
-	public async Task<long> Channel_Value() {
-		var channel = Channel.CreateBounded<ValueMsg>(new BoundedChannelOptions(Capacity) {
+	// Ring / channel capacities to sweep. Not virtual itself: BenchmarkDotNet resolves the source by
+	// name and rejects an overridden member as ambiguous, so groups override CapacityValues instead.
+	public IEnumerable<int> Capacities => CapacityValues();
+
+	protected virtual int[] CapacityValues() => [24];
+
+	protected Channel<T> CreateChannel<T>() =>
+		Channel.CreateBounded<T>(new BoundedChannelOptions(Capacity) {
 			SingleReader = true,
 			SingleWriter = true
 		});
+
+	// Channel consumer loop for the async RefMsg baselines. Generic only over the struct handler (the
+	// item type is fixed), so each instantiation is fully specialized and HandleAsync is a direct call.
+	protected static async Task ConsumeRefAsync<THandler>(ChannelReader<RefMsg> reader, THandler handler)
+		where THandler : struct, IAsyncWorkerHandler<RefMsg> {
+		while (await reader.WaitToReadAsync().ConfigureAwait(false))
+			while (reader.TryRead(out var item))
+				await handler.HandleAsync(item, CancellationToken.None);
+	}
+}
+
+/// <summary>Value (struct) item, SYNC handler: Channel vs copy <see cref="SpWorker{T, THandler}" /> vs zero-copy <see cref="ValueSpWorker{T, THandler}" />.</summary>
+[MemoryDiagnoser]
+public class SyncValueBenchmarks : WorkersBenchmarkBase {
+	[Benchmark(Baseline = true)]
+	public async Task<long> Channel_Value() {
+		var channel = CreateChannel<ValueMsg>();
 
 		var box = new Box();
 		var handler = new ValueSumHandler(box);
@@ -240,30 +266,18 @@ public class SyncValueBenchmarks {
 
 /// <summary>Value (struct) item, ASYNC handler (always suspends): Channel vs copy <see cref="AsyncSpWorker{T, THandler}" /> vs zero-copy <see cref="AsyncValueSpWorker{T, THandler}" />.</summary>
 [MemoryDiagnoser]
-public class AsyncValueBenchmarks {
-	private static readonly ValueMsg Msg = new() { Key = 1, Value = 2, Timestamp = 3, Flags = 4 };
-
-	[Params(24)]
-	public int Capacity;
-
-	[Params(10_000)]
-	public int ItemCount;
-
+public class AsyncValueBenchmarks : WorkersBenchmarkBase {
 	[Benchmark(Baseline = true)]
 	public async Task<long> Channel_Value() {
-		var channel = Channel.CreateBounded<ValueMsg>(new BoundedChannelOptions(Capacity) {
-			SingleReader = true,
-			SingleWriter = true
-		});
+		var channel = CreateChannel<ValueMsg>();
 
 		var box = new Box();
 		var handler = new AsyncValueSumHandler(box);
 		var consumer = Task.Run(async () => {
 			var reader = channel.Reader;
 			while (await reader.WaitToReadAsync().ConfigureAwait(false))
-			while (reader.TryRead(out var item)) {
-				await handler.HandleAsync(item, CancellationToken.None);
-			}
+				while (reader.TryRead(out var item))
+					await handler.HandleAsync(item, CancellationToken.None);
 		});
 
 		var writer = channel.Writer;
@@ -311,21 +325,10 @@ public class AsyncValueBenchmarks {
 
 /// <summary>Reference (class) item, SYNC handler: Channel vs copy <see cref="SpWorker{T, THandler}" /> (no zero-copy variant — needs <c>T : struct</c>).</summary>
 [MemoryDiagnoser]
-public class SyncRefBenchmarks {
-	private static readonly RefMsg Ref = new() { Key = 1, Value = 2, Timestamp = 3, Flags = 4 };
-
-	[Params(24)]
-	public int Capacity;
-
-	[Params(10_000)]
-	public int ItemCount;
-
+public class SyncRefBenchmarks : WorkersBenchmarkBase {
 	[Benchmark(Baseline = true)]
 	public async Task<long> Channel_Ref() {
-		var channel = Channel.CreateBounded<RefMsg>(new BoundedChannelOptions(Capacity) {
-			SingleReader = true,
-			SingleWriter = true
-		});
+		var channel = CreateChannel<RefMsg>();
 
 		long sum = 0;
 		var consumer = Task.Run(async () => {
@@ -356,7 +359,6 @@ public class SyncRefBenchmarks {
 			w.Dispatch(msg);
 
 		w.TryComplete();
-
 		await w.Completion.ConfigureAwait(false);
 		return box.Sum;
 	}
@@ -364,30 +366,14 @@ public class SyncRefBenchmarks {
 
 /// <summary>Reference (class) item, ASYNC handler (always suspends): Channel vs copy <see cref="AsyncSpWorker{T, THandler}" />.</summary>
 [MemoryDiagnoser]
-public class AsyncRefBenchmarks {
-	private static readonly RefMsg Ref = new() { Key = 1, Value = 2, Timestamp = 3, Flags = 4 };
-
-	[Params(24)]
-	public int Capacity;
-
-	[Params(10_000)]
-	public int ItemCount;
-
+public class AsyncRefBenchmarks : WorkersBenchmarkBase {
 	[Benchmark(Baseline = true)]
 	public async Task<long> Channel_Ref() {
-		var channel = Channel.CreateBounded<RefMsg>(new BoundedChannelOptions(Capacity) {
-			SingleReader = true,
-			SingleWriter = true
-		});
+		var channel = CreateChannel<RefMsg>();
 
 		var box = new Box();
 		var handler = new AsyncRefSumHandler(box);
-		var consumer = Task.Run(async () => {
-			var reader = channel.Reader;
-			while (await reader.WaitToReadAsync().ConfigureAwait(false))
-			while (reader.TryRead(out var item))
-				await handler.HandleAsync(item, CancellationToken.None);
-		});
+		var consumer = Task.Run(() => ConsumeRefAsync(channel.Reader, handler));
 
 		var writer = channel.Writer;
 		var msg = Ref;
@@ -439,30 +425,16 @@ public class AsyncRefBenchmarks {
 ///   how the worker handles a "mostly sync, occasionally async" workload.
 /// </summary>
 [MemoryDiagnoser]
-public class MixedRefBenchmarks {
-	private static readonly RefMsg Ref = new() { Key = 1, Value = 2, Timestamp = 3, Flags = 4 };
-
-	[Params(24, 1024)]
-	public int Capacity;
-
-	[Params(10_000)]
-	public int ItemCount;
+public class MixedRefBenchmarks : WorkersBenchmarkBase {
+	protected override int[] CapacityValues() => [24, 1024];
 
 	[Benchmark(Baseline = true)]
 	public async Task<long> Channel_Ref() {
-		var channel = Channel.CreateBounded<RefMsg>(new BoundedChannelOptions(Capacity) {
-			SingleReader = true,
-			SingleWriter = true
-		});
+		var channel = CreateChannel<RefMsg>();
 
 		var box = new Box();
 		var handler = new MixedAsyncRefHandler(box);
-		var consumer = Task.Run(async () => {
-			var reader = channel.Reader;
-			while (await reader.WaitToReadAsync().ConfigureAwait(false))
-			while (reader.TryRead(out var item))
-				await handler.HandleAsync(item, CancellationToken.None);
-		});
+		var consumer = Task.Run(() => ConsumeRefAsync(channel.Reader, handler));
 
 		var writer = channel.Writer;
 		var msg = Ref;
