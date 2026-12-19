@@ -55,9 +55,6 @@ internal sealed class SpRingCore<T> : IDisposable {
 	// Bound by the value workers to run their handler's Clear(ref T) on a slot at release (see
 	// ClearAndAdvanceHead); the copy-based workers, which never create a HandleScope, get SlotCleaner<T>.NoOp.
 	private SlotCleaner<T> _cleaner;
-#if WORKER_DIAGNOSTICS
-	internal readonly RingDiagnostics Diagnostics = new();
-#endif
 	private readonly ManualResetEventSlim _itemEvt = new(false); // set when items available (dedicated-thread consumers)
 	private readonly ManualResetEventSlim _spaceEvt = new(false); // set when space freed
 	private readonly AsyncAutoResetEvent? _itemReadyAsync; // async item signal (ThreadPool-async consumers); null on the dedicated-thread path
@@ -85,13 +82,9 @@ internal sealed class SpRingCore<T> : IDisposable {
 	// Producer-private count of slots written past _idx.Tail but not yet published (deferred publishing:
 	// TryEnqueueDeferred / Flush). The producer's write cursor is _idx.Tail + _p.Staged. Kept next to
 	// _p.CachedHead — both are producer-only, touched together.
-	// Producer-private backlog (opt-in, EnableOverflow): when the ring is full, deferred items queue here
-	// instead of blocking the producer, and go into the ring as one batch (one Tail publish) once it has
-	// room. FIFO: while anything is backlogged, new items join the backlog. Only a full backlog blocks.
-	private T[]? _overflow;
-	// The producer-private counters above (_p.CachedHead, _p.Staged) and the backlog cursors (_p.OvHead,
-	// _p.OvCount) live on their own padded line: _p.Staged is written per deferred item, and a plain class
-	// field would share a line with fields the consumer reads per item (_mask, _releaseStep).
+	// The producer-private counters above live on their own padded line: _p.Staged is written per deferred
+	// item, and a plain class field would share a line with fields the consumer reads per item (_mask,
+	// _releaseStep).
 	private ProducerCursors _p;
 	// Batched-release flush threshold for the FIFO drain loops: publish Head every this-many deferred
 	// releases (also always at run boundaries, and immediately when the producer is parked). max(1, …)
@@ -267,12 +260,8 @@ internal sealed class SpRingCore<T> : IDisposable {
 			// ~200-iteration spin phase (which re-reads _idx.Tail), so a commit whose — possibly
 			// store-buffer-hoisted — flag read missed the flag has its Tail store visible long before
 			// the consumer's fenced pre-park recheck.
-			if (Volatile.Read(ref _idx.ConsumerParked) != 0) {
-#if WORKER_DIAGNOSTICS
-				Diagnostics.ItemSignals++;
-#endif
+			if (Volatile.Read(ref _idx.ConsumerParked) != 0)
 				_itemEvt.Set();
-			}
 		} else {
 			// Async consumer parks without a spin phase, so the Dekker window is real: the full fence
 			// makes the Tail publish globally visible before the flag read, paired with the
@@ -299,7 +288,7 @@ internal sealed class SpRingCore<T> : IDisposable {
 	[MethodImpl(MethodImplOptions.AggressiveInlining)]
 	internal bool TryEnqueueUnguarded(T item) {
 		// Items staged by TryEnqueueDeferred go out first: the slot at _idx.Tail may hold one of them.
-		if ((_p.Staged | _p.OvCount) != 0 && !PublishAllUnguarded()) return false;
+		if (_p.Staged != 0) FlushUnguarded();
 		if (!TryReserve(out var tail))
 			return false;
 
@@ -311,13 +300,10 @@ internal sealed class SpRingCore<T> : IDisposable {
 	/// <summary>
 	///   Deferred publishing: write the item into the next slot but don't publish it yet. Staged items
 	///   become visible to the consumer together, with ONE Tail store, on <see cref="Flush" />, when
-	///   <see cref="_flushThreshold" /> of them have accumulated (auto-publish), before the producer blocks
-	///   on a full ring, or before the next plain <see cref="TryEnqueue" />. One publish per run means the
-	///   consumer claims the whole run at once (one Tail read, one wake) instead of one item per claim — the
-	///   Disruptor batch-publish technique (`publish(lo, hi)` is a single cursor store there too).
-	///   The caller must <see cref="Flush" /> at the end of its batch; until then up to
-	///   <c>_flushThreshold − 1</c> items can sit unpublished. False if the worker is no longer accepting
-	///   (staged-but-unflushed items are then dropped, like queued items on a hard stop).
+	///   <see cref="_flushThreshold" /> of them have accumulated, before the producer blocks on a full ring,
+	///   or before the next plain <see cref="TryEnqueue" /> — the Disruptor batch publish. See
+	///   <c>SpWorker.DispatchDeferred</c> for the caller contract. False if the worker is no longer
+	///   accepting (staged-but-unflushed items are then dropped, like queued items on a hard stop).
 	/// </summary>
 	[MethodImpl(MethodImplOptions.AggressiveInlining)]
 	internal bool TryEnqueueDeferred(T item) {
@@ -327,120 +313,24 @@ internal sealed class SpRingCore<T> : IDisposable {
 			return false;
 		}
 
-		var tail = _idx.Tail + _p.Staged;
-		// FIFO with a backlog needs no check here: every _p.CachedHead refresh is followed by a pump, so while
-		// anything is backlogged the ring looks full against _p.CachedHead and new items take the slow path.
-		Debug.Assert(_p.OvCount == 0 || tail - _p.CachedHead == _buffer.Length, "backlogged items must not be overtaken");
-		if (tail - _p.CachedHead != _buffer.Length) {
-			SlotRef(tail) = item;
-			if (++_p.Staged >= _flushThreshold) FlushUnguarded();
+		if (_idx.Tail + _p.Staged - _p.CachedHead == _buffer.Length && !MakeRoomDeferred()) {
 			DebugEndProduce();
-			return true;
+			return false;
 		}
 
-		var accepted = EnqueueDeferredSlow(item);
+		SlotRef(_idx.Tail + _p.Staged) = item;
+		if (++_p.Staged >= _flushThreshold) FlushUnguarded();
 		DebugEndProduce();
-		return accepted;
-	}
-
-	/// <summary>Opt-in producer backlog of <paramref name="capacity" /> items (rounded up to a power of two). Before Start.</summary>
-	internal void EnableOverflow(int capacity) =>
-		_overflow = new T[(int)BitOperations.RoundUpToPowerOf2((uint)Math.Max(capacity, 1))];
-
-	/// <summary>Items in the producer backlog. Producer thread only.</summary>
-	internal int Backlogged => _p.OvCount;
-
-	// Cold: the ring looks full, or items are backlogged.
-	[MethodImpl(MethodImplOptions.NoInlining)]
-	private bool EnqueueDeferredSlow(T item) {
-		if (_overflow is null) {
-			if (!MakeRoomDeferred()) return false;
-			SlotRef(_idx.Tail + _p.Staged) = item;
-			if (++_p.Staged >= _flushThreshold) FlushUnguarded();
-			return true;
-		}
-
-		_p.CachedHead = Volatile.Read(ref _idx.Head);
-		if (_p.OvCount != 0) PumpOverflow();
-		if (_p.OvCount == 0 && _idx.Tail + _p.Staged - _p.CachedHead != _buffer.Length) {
-			SlotRef(_idx.Tail + _p.Staged) = item;
-			if (++_p.Staged >= _flushThreshold) FlushUnguarded();
-			return true;
-		}
-
-		if (_p.OvCount == _overflow.Length) {
-			// Backlog full too: block like a plain producer until the ring frees space, then move a batch.
-			if (_p.Staged != 0) FlushUnguarded();
-			if (!WaitForSpaceSlow()) return false;
-			PumpOverflow();
-		}
-
-#if WORKER_DIAGNOSTICS
-		Diagnostics.Backlogged++;
-#endif
-		_overflow[(_p.OvHead + _p.OvCount) & (_overflow.Length - 1)] = item;
-		_p.OvCount++;
 		return true;
 	}
 
-	// Move as much of the backlog as fits (against _p.CachedHead) into the ring and publish it — staged
-	// items included — with one Tail store. The caller refreshed _p.CachedHead.
-	private void PumpOverflow() {
-		var n = Math.Min(_buffer.Length - (_idx.Tail + _p.Staged - _p.CachedHead), _p.OvCount);
-		if (n <= 0) return;
-		var overflow = _overflow!;
-		var mask = overflow.Length - 1;
-		var write = _idx.Tail + _p.Staged;
-		for (var i = 0; i < n; i++) {
-			ref var src = ref overflow[(_p.OvHead + i) & mask];
-			SlotRef(write + i) = src;
-			if (RuntimeHelpers.IsReferenceOrContainsReferences<T>()) src = default!;
-		}
-
-		_p.OvHead = (_p.OvHead + n) & mask;
-		_p.OvCount -= n;
-		_p.Staged += n;
-		FlushUnguarded();
-	}
-
-	// Publish everything: staged items and the whole backlog, blocking on a full ring while backlog
-	// remains. False if the worker stopped accepting meanwhile.
-	private bool PublishAllUnguarded() {
-		while (_p.OvCount != 0) {
-			if (_p.Staged != 0) FlushUnguarded();
-			_p.CachedHead = Volatile.Read(ref _idx.Head);
-			PumpOverflow();
-			if (_p.OvCount != 0 && !WaitForSpaceSlow()) return false;
-		}
-
-		if (_p.Staged != 0) FlushUnguarded();
-		return true;
-	}
-
-	/// <summary>
-	///   Publish every staged item with one Tail store (and wake the consumer if it is parked), and move as
-	///   much of the backlog into the ring as fits, without blocking: the rest goes on a later call.
-	/// </summary>
+	/// <summary>Publish every staged item with one Tail store (and wake the consumer if it is parked).</summary>
 	[MethodImpl(MethodImplOptions.AggressiveInlining)]
 	internal void Flush() {
-		if ((_p.Staged | _p.OvCount) == 0) return;
+		if (_p.Staged == 0) return;
 		DebugBeginProduce();
-		if (_p.OvCount != 0) {
-			_p.CachedHead = Volatile.Read(ref _idx.Head);
-			PumpOverflow();
-		}
-
-		if (_p.Staged != 0) FlushUnguarded();
+		FlushUnguarded();
 		DebugEndProduce();
-	}
-
-	/// <summary>Publish everything, blocking until the whole backlog is in the ring. Producer thread only.</summary>
-	internal bool FlushAll() {
-		if ((_p.Staged | _p.OvCount) == 0) return true;
-		DebugBeginProduce();
-		var ok = PublishAllUnguarded();
-		DebugEndProduce();
-		return ok;
 	}
 
 	// CommitTail(t) publishes Tail = t + 1 and runs the unchanged parked-flag signaling, so a batch is
@@ -556,9 +446,6 @@ internal sealed class SpRingCore<T> : IDisposable {
 	internal void PublishHead(int nextHead) {
 		Volatile.Write(ref _idx.Head, nextHead);
 		if (Volatile.Read(ref _idx.ProducerParked) != 0) {
-#if WORKER_DIAGNOSTICS
-			Diagnostics.SpaceSignals++;
-#endif
 			_spaceEvt.Set();
 		}
 	}
@@ -711,9 +598,6 @@ internal sealed class SpRingCore<T> : IDisposable {
 		// Parked flag mirrors WaitForItemSlow: raised for the whole slow path, read by AdvanceHead
 		// instead of a per-item _idx.Tail read. Spurious Sets while still spinning are harmless.
 		Volatile.Write(ref _idx.ProducerParked, 1);
-#if WORKER_DIAGNOSTICS
-		Diagnostics.ProducerWaits++;
-#endif
 		try {
 			var spins = 0;
 			int head;
@@ -728,9 +612,6 @@ internal sealed class SpRingCore<T> : IDisposable {
 				// Head-write→flag-read), then park. See WaitForItemSlow.
 				Interlocked.MemoryBarrier();
 				if (_idx.Tail - Volatile.Read(ref _idx.Head) != _buffer.Length) continue;
-#if WORKER_DIAGNOSTICS
-				Diagnostics.ProducerParks++;
-#endif
 				_spaceEvt.Wait();
 				_spaceEvt.Reset();
 				spins = 0;
@@ -755,9 +636,6 @@ internal sealed class SpRingCore<T> : IDisposable {
 		// a spurious Set while we're still spinning — harmless (latching event) — but a commit can never
 		// find the flag down while we end up parked. Cleared on every exit.
 		Volatile.Write(ref _idx.ConsumerParked, 1);
-#if WORKER_DIAGNOSTICS
-		Diagnostics.ConsumerWaits++;
-#endif
 		try {
 			var spins = 0;
 			while (_idx.Head == Volatile.Read(ref _idx.Tail)) {
@@ -776,9 +654,6 @@ internal sealed class SpRingCore<T> : IDisposable {
 				// CommitTail's Tail-write→flag-read. If an item slipped in, drain it instead of parking.
 				Interlocked.MemoryBarrier();
 				if (_idx.Head != Volatile.Read(ref _idx.Tail)) return true;
-#if WORKER_DIAGNOSTICS
-				Diagnostics.ConsumerParks++;
-#endif
 				_itemEvt.Wait();
 				_itemEvt.Reset();
 				spins = 0;
@@ -817,6 +692,4 @@ internal struct PaddedIndices {
 internal struct ProducerCursors {
 	[FieldOffset(128)] public int CachedHead; // lower bound on the consumer's Head (gating sequence)
 	[FieldOffset(132)] public int Staged; // written past _idx.Tail, not yet published
-	[FieldOffset(136)] public int OvHead; // backlog read cursor
-	[FieldOffset(140)] public int OvCount; // items in the backlog
 }

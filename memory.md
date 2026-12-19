@@ -22,7 +22,8 @@ slot at a time, with the cross-core handshake paid on the (bottleneck) worker.
   ring hurts balanced placement under skew (hot keys stay in flight, so pinned).
 - Actor hosts default to Batched + step = capacity/2. `SpWorker` keeps Eager + 32 (general primitive).
 - A producer-side **backlog** (`SpWorker(overflow:)`, opt-in, unused by default) measured ≈ a bigger
-  ring under sustained overload; parked, not removed. Its case would be bursts.
+  ring under sustained overload; removed in the cleanup (git history has it). Its case would be bursts.
+- The `WORKER_DIAGNOSTICS` park/wake counters were removed too: their only consumer was this probe.
 - Kafka adapter loop: `Consume(0)` until null → `Flush()` (natural batch end), cap ≈ 32 × workers.
 - Messages are large reference types (~1 KB+), so **ring capacity = a cap on live messages** (memory
   budget: workers × capacity × message size). Probe with 1 KB per-record allocations: workstation GC

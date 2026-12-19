@@ -23,39 +23,6 @@ public class AsyncSpWorkerTests {
 		Assert.That(w.Processed, Is.EqualTo(Enumerable.Range(0, 10)));
 	}
 
-	[Test]
-	public void Cancellation_Cancels_Completion() {
-		using var w = new Rec(16, TimeSpan.FromMilliseconds(30));
-		using var cts = new CancellationTokenSource();
-		w.Start(cts.Token);
-		for (var i = 0; i < 100; i++) w.Dispatch(i);
-
-		Thread.Sleep(50);
-		cts.Cancel();
-
-		var agg = Assert.Throws<AggregateException>(() => w.Completion.Wait(2000));
-		Assert.That(agg!.InnerException, Is.InstanceOf<OperationCanceledException>());
-
-		Assert.That(w.CompletedWith, Has.Count.EqualTo(1));
-		Assert.That(w.CompletedWith[0], Is.InstanceOf<OperationCanceledException>());
-	}
-
-	[Test]
-	public async Task Dispatch_Blocks_When_Full() {
-		using var w = new Rec(2, TimeSpan.FromMilliseconds(100));
-		w.Start();
-		w.Dispatch(1);
-		w.Dispatch(2);
-		w.Dispatch(3);
-
-		var dispatchTask = Task.Run(() => w.Dispatch(4));
-		Assert.That(dispatchTask.Wait(20), Is.False, "dispatch should block until space");
-		Assert.That(await dispatchTask, Is.True);
-
-		w.TryComplete();
-		Assert.That(w.Completion.Wait(2000), Is.True);
-	}
-
 	// Like the contract's boundary-churn guard, but the handler completes asynchronously (Task.Yield) so every item goes through the
 	// ThreadPool async resume per item (plus the async item-signal at empty points).
 	[Test]
@@ -98,15 +65,12 @@ public class AsyncSpWorkerTests {
 
 	private readonly struct RecordingHandler : IAsyncWorkerHandler<int> {
 		private readonly RecordingState _state;
-		private readonly TimeSpan _syncDelay;
 		private readonly TimeSpan _asyncDelay;
 		private readonly Action<int>? _hook;
 		private readonly bool _yield;
 
-		public RecordingHandler(RecordingState state, TimeSpan syncDelay, TimeSpan asyncDelay,
-			Action<int>? hook, bool yield) {
+		public RecordingHandler(RecordingState state, TimeSpan asyncDelay, Action<int>? hook, bool yield) {
 			_state = state;
-			_syncDelay = syncDelay;
 			_asyncDelay = asyncDelay;
 			_hook = hook;
 			_yield = yield;
@@ -114,7 +78,6 @@ public class AsyncSpWorkerTests {
 
 		public async ValueTask HandleAsync(int item, CancellationToken cancellationToken) {
 			_hook?.Invoke(item);
-			if (_syncDelay > TimeSpan.Zero) Thread.Sleep(_syncDelay);
 			if (_yield) await Task.Yield();
 			if (_asyncDelay > TimeSpan.Zero) await Task.Delay(_asyncDelay, cancellationToken);
 			lock (_state.Processed) _state.Processed.Add(item);
@@ -135,12 +98,11 @@ public class AsyncSpWorkerTests {
 		private readonly RecordingState _state = new();
 
 		public Rec(int capacity,
-			TimeSpan syncDelay = default,
 			TimeSpan asyncDelay = default,
 			Action<int>? hook = null,
 			bool yield = false) =>
 			_worker = new AsyncSpWorker<int, RecordingHandler>(
-				new RecordingHandler(_state, syncDelay, asyncDelay, hook, yield), capacity);
+				new RecordingHandler(_state, asyncDelay, hook, yield), capacity);
 
 		public List<int> Processed => _state.Processed;
 		public List<Exception?> CompletedWith => _state.CompletedWith;

@@ -17,6 +17,7 @@ public interface IPublishWorker<T> : IDisposable where T : struct {
 /// <summary>Recording harness over a Publish-style worker of <see cref="int" />.</summary>
 public interface IPublishRecorder : IPublishWorker<int> {
 	List<int> Processed { get; }
+	List<Exception> Errors { get; }
 }
 
 /// <summary>
@@ -27,6 +28,14 @@ public interface IPublishRecorder : IPublishWorker<int> {
 public abstract class PublishWorkerContractTests {
 	/// <summary>The worker's recording harness with its default configuration.</summary>
 	protected abstract IPublishRecorder Create(int capacity);
+
+	/// <summary>
+	///   Recording harness with explicit release mode. <paramref name="hook" /> runs per item before the
+	///   head advances past it unless <paramref name="releaseEarly" /> (sync worker: inside Handle; async
+	///   worker: inside a truly-async tail). <paramref name="throwOnProcess" /> makes the handler throw.
+	/// </summary>
+	protected abstract IPublishRecorder Create(int capacity, Action<int>? hook, bool releaseEarly,
+		bool throwOnProcess = false);
 
 	/// <summary>Worker whose handler records every <c>Clear</c> into <paramref name="probe" />.</summary>
 	protected abstract IPublishWorker<Boxed> CreateClearProbeWorker(ClearProbe probe);
@@ -88,6 +97,97 @@ public abstract class PublishWorkerContractTests {
 	// Deterministic lost-wakeup guard for the item signal — reliably parks the consumer first (sync:
 	// _itemEvt, async: WaitForItemAsync), unlike the churn test, so a dropped empty→non-empty Set() in
 	// PublishScope.Dispose is always caught.
+	// Handler never calls Release: the loop's safety-net Release must advance the head so later items flow.
+	[Test]
+	public void Safety_Net_Release_When_Handler_Doesnt() {
+		using var w = Create(2, hook: null, releaseEarly: false);
+		w.Start();
+
+		for (var i = 0; i < 10; i++) {
+			using var scope = w.Publish();
+			scope.Event() = i;
+		}
+
+		w.TryComplete();
+		Assert.That(w.Completion.Wait(2000), Is.True);
+		Assert.That(w.Processed, Is.EqualTo(Enumerable.Range(0, 10)));
+	}
+
+	// A throwing handler is reported to OnError (synchronously) and the worker keeps draining. Held: the
+	// loop's safety-net Release frees the slot. Released: the safety net's second Release must be a no-op
+	// (idempotent IsReleased) — a double head advance would consume an unpublished slot or hang.
+	[TestCase(false, TestName = "Handler_Throw_Reported_To_OnError_And_Worker_Continues")]
+	[TestCase(true, TestName = "Handler_Release_Then_Throw_Does_Not_Double_Advance_Head")]
+	public void Handler_Throw_Reported_To_OnError_And_Worker_Continues(bool releaseEarly) {
+		using var w = Create(4, hook: null, releaseEarly, throwOnProcess: true);
+		w.Start();
+
+		const int n = 10;
+		for (var i = 0; i < n; i++) {
+			using var scope = w.Publish();
+			scope.Event() = i;
+		}
+
+		w.TryComplete();
+		Assert.That(w.Completion.Wait(2000), Is.True, "worker must drain, not deadlock, when every handler throws");
+		Assert.That(w.Processed, Is.Empty);
+		Assert.That(w.Errors, Has.Count.EqualTo(n));
+		Assert.That(w.Errors[0], Is.InstanceOf<InvalidOperationException>());
+	}
+
+	[Test]
+	public async Task Cancellation_Stops_The_Worker() {
+		using var w = Create(4);
+		using var cts = new CancellationTokenSource();
+		w.Start(cts.Token);
+
+		cts.Cancel();
+		var completed = await Task.WhenAny(w.Completion, Task.Delay(2000));
+		Assert.That(completed, Is.SameAs(w.Completion));
+		Assert.That(w.Completion.IsCanceled, Is.True);
+	}
+
+	// Forces the producer to block on the space event repeatedly (slow consumer, no early release, tiny
+	// buffer), exercising the full→non-full conditional Set(). Every blocked Publish must be re-signaled.
+	[Test]
+	public async Task Blocking_Producer_Is_Always_Re_Signaled_When_Space_Frees() {
+		using var w = Create(2, hook: i => { if (i % 10 == 0) Thread.Sleep(1); }, releaseEarly: false);
+		w.Start();
+
+		const int n = 2_000;
+		await Task.Run(() => {
+			for (var i = 0; i < n; i++) {
+				using var scope = w.Publish();
+				scope.Event() = i;
+			}
+		});
+		w.TryComplete();
+		WorkerTestUtil.AwaitCompletionOrStall(w.Completion, () => WorkerTestUtil.CountOf(w.Processed), n);
+
+		Assert.That(w.Processed, Is.EqualTo(Enumerable.Range(0, n)));
+	}
+
+	// "Queue cleaned up on shutdown": Complete called while the buffer is FULL (consumer gated mid-item,
+	// head not advanced) must still drain every committed item and resolve Completion — no item stranded.
+	[Test]
+	public void Complete_Drains_A_Full_Buffer() {
+		var entered = new ManualResetEventSlim(false);
+		var gate = new ManualResetEventSlim(false);
+		using var w = Create(2, hook: i => { if (i == 0) { entered.Set(); gate.Wait(); } }, releaseEarly: false);
+		w.Start();
+
+		using (var s = w.Publish()) s.Event() = 0;
+		Assert.That(entered.Wait(2000), Is.True, "consumer must enter item 0's hook before we fill the ring");
+		// head not yet advanced past 0; cap=2 ring now holds 0 and 1 → full.
+		using (var s = w.Publish()) s.Event() = 1;
+
+		Assert.That(w.TryComplete(), Is.True);
+		gate.Set();
+		WorkerTestUtil.AwaitCompletionOrStall(w.Completion, () => WorkerTestUtil.CountOf(w.Processed), 2);
+
+		Assert.That(w.Processed, Is.EqualTo(new[] { 0, 1 }));
+	}
+
 	[Test]
 	public void Publish_Wakes_An_Idle_Parked_Worker() {
 		using var w = Create(4);
@@ -106,9 +206,9 @@ public abstract class PublishWorkerContractTests {
 		Assert.That(w.Processed, Is.EqualTo(new[] { 1, 2 }));
 	}
 
-	// A ref-containing struct T must still have its slot cleared on Release (HandleScope.Release clears
-	// when IsReferenceOrContainsReferences<T>), so a drained item is collectable and the ring doesn't pin
-	// it. The int-based tests only cover the skip-clear (blittable) side; this covers the clear side.
+	// A ref-containing struct T must still have its slot cleared on Release (HandleScope.Release runs the
+	// handler's Clear), so a drained item is collectable and the ring doesn't pin it. The int-based tests
+	// only cover the no-op Clear side; this covers a Clear that drops the reference.
 	[Test]
 	public void Ref_Containing_Struct_Slots_Are_Cleared_After_Drain() {
 		var w = CreateRefClearingWorker();

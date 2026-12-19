@@ -8,6 +8,14 @@ using NUnit.Framework;
 public class ValueSpWorkerContractTests : PublishWorkerContractTests {
 	protected override IPublishRecorder Create(int capacity) => new ValueSpWorkerTests.Rec(capacity);
 
+	protected override IPublishRecorder Create(int capacity, Action<int>? hook, bool releaseEarly,
+		bool throwOnProcess = false) =>
+		new ValueSpWorkerTests.Rec(capacity) {
+			Hook = hook is { } h ? arg => h(arg.Value) : null,
+			ReleaseEarly = releaseEarly,
+			ThrowOnProcess = throwOnProcess
+		};
+
 	protected override IPublishWorker<Boxed> CreateClearProbeWorker(ClearProbe probe) =>
 		new Adapter<Boxed, ClearProbeHandler>(new(new ClearProbeHandler(probe), 8));
 
@@ -206,23 +214,6 @@ public class ValueSpWorkerTests {
 	// --- Release semantics --------------------------------------------------------
 
 	[Test]
-	public void Safety_Net_Release_When_Handler_Doesnt() {
-		// Handler never calls Release. The loop's finally must release so _head
-		// advances and we can process further items.
-		using var w = new Rec(2) { ReleaseEarly = false };
-		w.Start();
-
-		for (var i = 0; i < 10; i++) {
-			using var scope = w.Publish();
-			scope.Event() = i;
-		}
-
-		w.TryComplete();
-		Assert.That(w.Completion.Wait(2000), Is.True);
-		Assert.That(w.Processed, Is.EqualTo(Enumerable.Range(0, 10)));
-	}
-
-	[Test]
 	public async Task Early_Release_Unblocks_Producer_Before_Handler_Returns() {
 		// Capacity 2. Sequence:
 		//   publish(1) → slot 0. Loop picks it up, Release early → head advances, Hook blocks.
@@ -266,50 +257,6 @@ public class ValueSpWorkerTests {
 		Assert.That(w.Completion.Wait(2000), Is.True);
 	}
 
-	[Test]
-	public void Handler_Throw_Reported_To_OnError_And_Worker_Continues() {
-		// If the handler throws before calling Release, the loop's finally must release so
-		// subsequent items flow. The exception is no longer swallowed — it goes to OnError
-		// (synchronously) and the worker continues draining.
-		using var w = new Rec(4) { ThrowOnProcess = true };
-		w.Start();
-
-		for (var i = 0; i < 5; i++) {
-			using var scope = w.Publish();
-			scope.Event() = i;
-		}
-
-		w.TryComplete();
-		Assert.That(w.Completion.Wait(2000), Is.True);
-		// Handler threw on all of them → nothing recorded, but every throw is reported to
-		// OnError and the worker must have drained (not deadlocked) for Completion to resolve.
-		Assert.That(w.Processed, Is.Empty);
-		Assert.That(w.Errors, Has.Count.EqualTo(5));
-		Assert.That(w.Errors[0], Is.InstanceOf<InvalidOperationException>());
-	}
-
-	[Test]
-	public void Handler_Release_Then_Throw_Does_Not_Double_Advance_Head() {
-		// ReleaseEarly + ThrowOnProcess: handler releases the slot, then throws.
-		// The loop's finally calls scope.Release() again — the idempotent IsReleased flag
-		// makes it a no-op. A double-advance would desynchronize head/tail and either consume
-		// an unpublished slot or hang. We verify by pumping 10 items and confirming the
-		// worker drains to completion (no hang) even though every handler throws.
-		using var w = new Rec(4) { ReleaseEarly = true, ThrowOnProcess = true };
-		w.Start();
-
-		for (var i = 0; i < 10; i++) {
-			using var scope = w.Publish();
-			scope.Event() = i;
-		}
-
-		w.TryComplete();
-		Assert.That(w.Completion.Wait(2000), Is.True,
-			"worker must drain cleanly even with release-then-throw pattern");
-		Assert.That(w.Processed, Is.Empty);
-		Assert.That(w.Errors, Has.Count.EqualTo(10));
-	}
-
 	// --- Completion / cancellation ------------------------------------------------
 
 	[Test]
@@ -337,19 +284,6 @@ public class ValueSpWorkerTests {
 		Assert.That(w.TryComplete(), Is.True);
 		Assert.That(w.TryComplete(), Is.False);
 		Assert.That(w.Completion.Wait(2000), Is.True);
-	}
-
-	[Test]
-	public async Task Cancellation_Stops_The_Worker() {
-		using var w = new Rec(4);
-		var cts = new CancellationTokenSource();
-		w.Start(cts.Token);
-
-		cts.Cancel();
-		// Completion should resolve as cancelled.
-		var completed = await Task.WhenAny(w.Completion, Task.Delay(2000));
-		Assert.That(completed, Is.EqualTo(w.Completion));
-		Assert.That(w.Completion.IsCanceled, Is.True);
 	}
 
 	[Test]
@@ -402,58 +336,12 @@ public class ValueSpWorkerTests {
 		// drains until Head == Tail then exits — unaware of a reserved-but-uncommitted slot. So the one
 		// publish that is mid reserve→commit exactly when TryComplete fires can be dropped: counted in
 		// `published`, but its commit lands after the worker has exited. With a single producer thread
-		// at most one publish is ever in flight, so the gap is at most one. (This cross-thread race
-		// can't happen in production: dispatch Publish() and OnPartitionsRevoked's TryComplete() both
-		// run on the consume thread, serialized by Confluent's synchronous rebalance callbacks.)
+		// at most one publish is ever in flight, so the gap is at most one. Calling Publish and TryComplete
+		// from the single producer thread (the SPSC contract) rules this race out.
 		var finalPublished = Volatile.Read(ref published);
 		Assert.That(w.Processed, Has.Count.InRange(finalPublished - 1, finalPublished),
 			"every committed publish is processed except, at most, the single one in flight when "
 			+ "TryComplete raced in");
-	}
-
-	// --- Edge-triggered signaling regression guards -------------------------------
-
-	// Forces the producer to block on the space event repeatedly (slow consumer, tiny buffer), exercising
-	// the full→non-full conditional Set(). Every blocked Publish must be re-signaled; no hang.
-	[Test]
-	public async Task Blocking_Producer_Is_Always_Re_Signaled_When_Space_Frees() {
-		using var w = new Rec(2);
-		w.Hook = arg => { if (arg.Value % 10 == 0) Thread.Sleep(1); };
-		w.Start();
-
-		const int n = 2_000;
-		await Task.Run(() => {
-			for (var i = 0; i < n; i++) {
-				using var scope = w.Publish();
-				scope.Event() = i;
-			}
-		});
-		w.TryComplete();
-		WorkerTestUtil.AwaitCompletionOrStall(w.Completion, () => WorkerTestUtil.CountOf(w.Processed), n);
-
-		Assert.That(w.Processed, Is.EqualTo(Enumerable.Range(0, n)));
-	}
-
-	// "Queue cleaned up on shutdown": Complete called while the buffer is FULL (consumer gated mid-process)
-	// must still drain every committed item and resolve Completion within a bound — no item stranded.
-	[Test]
-	public void Complete_Drains_A_Full_Buffer() {
-		var entered = new ManualResetEventSlim(false);
-		var gate = new ManualResetEventSlim(false);
-		using var w = new Rec(2);
-		w.Hook = arg => { if (arg.Value == 0) { entered.Set(); gate.Wait(); } };
-		w.Start();
-
-		using (var s = w.Publish()) s.Event() = 0;
-		Assert.That(entered.Wait(2000), Is.True, "consumer must enter Handle(0) before we fill the ring");
-		// head still 0 (released only after Handle); cap=2 ring now holds 0 and 1 → full.
-		using (var s = w.Publish()) s.Event() = 1;
-
-		Assert.That(w.TryComplete(), Is.True);
-		gate.Set();
-		WorkerTestUtil.AwaitCompletionOrStall(w.Completion, () => WorkerTestUtil.CountOf(w.Processed), 2);
-
-		Assert.That(w.Processed, Is.EqualTo(new[] { 0, 1 }));
 	}
 
 	// Shared, observable state the struct handler writes through (the struct is copied into the worker;

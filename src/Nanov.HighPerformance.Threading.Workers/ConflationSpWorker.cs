@@ -12,21 +12,8 @@ using Nanov.HighPerformance.Threading.Workers.Internal;
 ///   order. There is no merge or drop callback — conflation is a plain override. Zero per-message allocation;
 ///   blocking backpressure when <see cref="Capacity" /> distinct keys are pending.
 ///   <para>
-///     This is the <b>last-wins twin</b> of <see cref="CoalescingSpWorker{TKey, TValue, THandler}" /> (which is
-///     exactly-once additive): it shares the coalescer's two structures — a producer-private, no-relocation
-///     <see cref="CoalescingKeyMap{TKey, TValue}" /> of stable cells (<c>{Key, Value, State}</c>) plus a
-///     <see cref="SpRingCore{T}" /> of dirty cell <c>int</c> indices — but replaces the 4-state merge lock with
-///     a 3-state <b>presence</b> word (<c>Free</c>/<c>Available</c>/<c>Consuming</c>) and plain overwrite
-///     instead of a read-modify-write. Last-wins has no merge to serialize, so the producer just writes the
-///     cell's <c>Value</c> (a single atomic reference write — hence <typeparamref name="TValue" /> is a
-///     <see langword="class" />) and flips the state with one <see cref="Interlocked.Exchange(ref int, int)" />.
-///     <c>Value</c> has a <b>single writer, the producer</b> — the consumer never writes it (it only reads
-///     the latest and flips <c>State</c>). It must not: the producer's <c>Value</c> write and its
-///     <c>State</c> publish are not one atomic step, so a consumer clear can null a value the producer has
-///     written but not yet published, stranding the next ring entry with a <c>null</c>. The reference is
-///     released for GC when the producer overwrites it (the key's next dispatch) or the cell is evicted.
-///     Eviction is the coalescer's unchanged producer-side, state-gated tombstone (a slot is reclaimed only
-///     while <c>Free</c>, resetting the cell), which both frees the value and makes a handed-out index safe to reuse.
+///     The <b>last-wins twin</b> of <see cref="CoalescingSpWorker{TKey, TValue, THandler}" />;
+///     <typeparamref name="TValue" /> is a <see langword="class" /> so the overwrite is one atomic reference write.
 ///   </para>
 ///   The handler is a <see langword="struct" /> constrained to <see cref="IConflationWorkerHandler{TKey, TValue}" />
 ///   so <c>Handle</c>/<c>OnError</c>/<c>OnCompleted</c> devirtualize and inline. Single producer is the caller's
@@ -136,7 +123,7 @@ public sealed class ConflationSpWorker<TKey, TValue, THandler> : IDisposable, IW
 					// Release: Consuming -> Free. Fails iff the producer re-dirtied (set Available) during the read,
 					// in which case a fresh ring entry already exists → leave the cell queued (redelivered).
 					// Never null cell.Value here, not even conditionally: the producer is its single writer (see
-					// the class doc and the CLAUDE.md invariants).
+					// the CLAUDE.md invariants).
 					Interlocked.CompareExchange(ref cell.State, Free, Consuming);
 
 					try {

@@ -28,10 +28,7 @@ public sealed class AsyncValueSpWorker<T, THandler> : IDisposable, IWorkerQueue
 		_core = new SpRingCore<T>(capacity, MakeCleaner()); // ThreadPool-async mode — no dedicated thread
 	}
 
-	// Bridge for HandleScope.Release → SpRingCore.ClearSlot to reach this worker's strongly-typed handler
-	// without the (THandler-erased) core/scope naming THandler. The trampoline is a static method on this
-	// closed generic, so it can name THandler; the holder (this) is a GC-tracked object, so nothing is a
-	// raw pointer into the heap. _handler.Clear runs in-place on the field (state persists, devirtualized).
+	// see SlotCleaner<T>
 	private unsafe SlotCleaner<T> MakeCleaner() => new(this, &ClearTrampoline);
 
 	private static void ClearTrampoline(object holder, ref T slot) =>

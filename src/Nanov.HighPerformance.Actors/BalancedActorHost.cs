@@ -48,23 +48,16 @@ public sealed class BalancedActorHost<TKey, TMsg, TState, TActor> : IDisposable
 
 	/// <param name="actor">The actor behaviour; copied into every worker.</param>
 	/// <param name="workerCount">Number of workers (threads).</param>
-	/// <param name="capacity">Mailbox capacity per worker (rounded up to a power of two).</param>
+	/// <param name="capacity">
+	///   Mailbox capacity per worker (rounded up to a power of two). Workers run batched release and publish
+	///   freed slots every capacity/2 messages and at every run end: rare releases measured up to 2× faster
+	///   than per-32 at 8 workers.
+	/// </param>
 	/// <param name="expectedActors">
 	///   Optional sizing hint: keys expected at once. Avoids growing (and the key map's rehash pauses)
 	///   while running; not a limit.
 	/// </param>
-	/// <param name="release">How workers free slots for a sender waiting on a full ring.</param>
-	/// <param name="overflow">
-	///   Sender-side backlog per worker, in messages (0 = none): a full mailbox queues messages there instead
-	///   of blocking the sender; only a full backlog blocks. It drains on the sender's calls, so keep calling
-	///   <see cref="Flush" /> (every poll does).
-	/// </param>
-	/// <param name="releaseEvery">
-	///   Worker release step: freed mailbox slots are published every this-many messages and at every run
-	///   end (0 = half the capacity). Rare releases measured up to 2× faster than per-32 at 8 workers.
-	/// </param>
-	public BalancedActorHost(TActor actor, int workerCount, int capacity, int expectedActors = 0,
-		ProducerRelease release = ProducerRelease.Batched, int overflow = 0, int releaseEvery = 0) {
+	public BalancedActorHost(TActor actor, int workerCount, int capacity, int expectedActors = 0) {
 		ArgumentOutOfRangeException.ThrowIfNegative(expectedActors);
 		ArgumentOutOfRangeException.ThrowIfLessThan(workerCount, 1);
 		_store = new(expectedActors);
@@ -77,20 +70,14 @@ public sealed class BalancedActorHost<TKey, TMsg, TState, TActor> : IDisposable
 		var completions = new Task[workerCount];
 		for (var i = 0; i < workerCount; i++) {
 			_sides[i] = new(actor, _store, _shared);
-			_workers[i] = new(new(_sides[i]), capacity, $"actor-worker-{i}", release, overflow,
-				releaseEvery > 0 ? releaseEvery : Math.Max(1, capacity / 2));
+			_workers[i] = new(new(_sides[i]), capacity, $"actor-worker-{i}", ProducerRelease.Batched,
+				Math.Max(1, capacity / 2));
 			completions[i] = _workers[i].Completion;
 		}
 
 		_completion = Task.WhenAll(completions);
 	}
 
-#if WORKER_DIAGNOSTICS
-	/// <summary>Diagnostic builds only: each worker's ring counters.</summary>
-	public RingDiagnostics[] Diagnostics() =>
-		Array.ConvertAll(_workers, static w => w.Diagnostics);
-
-#endif
 	/// <summary>Number of workers.</summary>
 	public int WorkerCount => _workers.Length;
 
@@ -191,7 +178,7 @@ public sealed class BalancedActorHost<TKey, TMsg, TState, TActor> : IDisposable
 	public bool TryComplete() {
 		if (Interlocked.Exchange(ref _completed, 1) != 0) return false;
 		foreach (var worker in _workers)
-			worker.FlushAll();
+			worker.Flush();
 		foreach (var worker in _workers)
 			worker.TryComplete();
 		return true;

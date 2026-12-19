@@ -9,9 +9,7 @@ using Nanov.HighPerformance.Actors;
 //  mailbox (ring) size costs.
 //    • Messages are what production sends: a reference type, ~1 KB, allocated per record (deserialization
 //      can't target a reused object). The ring holds references; ring capacity bounds the messages alive.
-//    • Two sender modes. overload: the sender tells as fast as it can (always ahead of the workers).
-//      paced80: the sender offers 80% of the workers' capacity at a steady rate, as a real consumer whose
-//      per-record cost keeps it below the workers.
+//    • The sender tells as fast as it can (always ahead of the workers).
 //    • The sender batches like the Kafka adapter: Flush every 32 × workers records.
 //    • Spread of work (busiest / average), busy share (messages × handler cost / wall time), and GC
 //      collections per generation per 1M messages: a deep queue lets messages survive gen0.
@@ -72,7 +70,6 @@ public sealed class ProbeCounters {
 public static class ActorUtilizationProbe {
 	private const int Messages = 2_000_000;
 	private const int Actors = 10_000;
-	private const double PacedLoad = 0.8;
 
 	public static void Run(int[]? workerCounts = null) {
 		var spin = 8;
@@ -80,19 +77,18 @@ public static class ActorUtilizationProbe {
 		Console.WriteLine($"handler cost: SpinWait({spin}) ≈ {perMessageNs:0} ns; message ~1 KB ref, allocated per record; " +
 			$"GC {(GCSettings.IsServerGC ? "server" : "workstation")}");
 		Console.WriteLine(
-			"mode      system     ring workers spread    ns/msg  ideal  imbal  busy  gc0/1M gc1/1M gc2/1M");
+			"system     ring workers spread    ns/msg  ideal  imbal  busy  gc0/1M gc1/1M gc2/1M");
 		foreach (var workers in workerCounts ?? new[] { 4, 8 })
 		foreach (var spread in new[] { Spread.Uniform, Spread.Skewed }) {
 			var seq = ActorHostBenchmarks.Generate(spread, Actors, Messages, new Random(42));
-			foreach (var paced in new[] { false, true })
 			foreach (var ring in new[] { 64, 128, 256, 1024 }) {
-				Measure(paced, false, ring, workers, spread, seq, spin, perMessageNs);
-				Measure(paced, true, ring, workers, spread, seq, spin, perMessageNs);
+				Measure(false, ring, workers, spread, seq, spin, perMessageNs);
+				Measure(true, ring, workers, spread, seq, spin, perMessageNs);
 			}
 		}
 	}
 
-	private static void Measure(bool paced, bool balanced, int ring, int workers, Spread spread, int[] seq,
+	private static void Measure(bool balanced, int ring, int workers, Spread spread, int[] seq,
 		int spin, double perMessageNs) {
 		var counters = new ProbeCounters();
 		var actor = new ProbeActor(counters, spin);
@@ -133,18 +129,12 @@ public static class ActorUtilizationProbe {
 
 		var batch = 32 * workers; // the adapter's poll batch cap
 		var idealNs = perMessageNs / workers;
-		var intervalTicks = paced ? idealNs / PacedLoad * Stopwatch.Frequency / 1e9 : 0;
 		var before = counters.Snapshot();
 		var gc0 = GC.CollectionCount(0);
 		var gc1 = GC.CollectionCount(1);
 		var gc2 = GC.CollectionCount(2);
 		var start = Stopwatch.GetTimestamp();
 		for (var i = 0; i < seq.Length; i++) {
-			if (paced) {
-				var due = start + (long)(i * intervalTicks);
-				while (Stopwatch.GetTimestamp() < due) { }
-			}
-
 			tell(seq[i], new ProbeRecord());
 			if (i % batch == batch - 1) flush();
 		}
@@ -168,7 +158,7 @@ public static class ActorUtilizationProbe {
 		var avg = (double)seq.Length / workers;
 		var busy = total * perMessageNs / workers / wallNs; // average busy share across workers
 		Console.WriteLine(
-			$"{(paced ? "paced80" : "overload"),-9} {(balanced ? "balanced" : "static"),-9} {ring,5} " +
+			$"{(balanced ? "balanced" : "static"),-9} {ring,5} " +
 			$"{workers,7} {spread,-8} {wallNs / seq.Length,7:0.0} {idealNs,6:0.0}  {max / avg,5:0.00} {busy,5:P0}  " +
 			$"{g0,6:0.0} {g1,6:0.0} {g2,6:0.0}");
 

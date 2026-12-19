@@ -66,6 +66,44 @@ public abstract class DispatchWorkerContractTests {
 		Assert.That(w.CompletedWith[0], Is.SameAs(err));
 	}
 
+	[Test]
+	public void Cancellation_Stops_Worker_And_Completion_Is_Cancelled() {
+		using var w = Create(16, hook: _ => Thread.Sleep(50));
+		using var cts = new CancellationTokenSource();
+		w.Start(cts.Token);
+		for (var i = 0; i < 100; i++) w.Dispatch(i);
+
+		Thread.Sleep(80); // let a couple finish
+		cts.Cancel();
+
+		var agg = Assert.Throws<AggregateException>(() => w.Completion.Wait(2000));
+		Assert.That(agg!.InnerException, Is.InstanceOf<OperationCanceledException>());
+
+		Assert.That(w.Processed, Has.Count.LessThan(100));
+		Assert.That(w.CompletedWith, Has.Count.EqualTo(1));
+		Assert.That(w.CompletedWith[0], Is.InstanceOf<OperationCanceledException>());
+	}
+
+	[Test]
+	public async Task Dispatch_Blocks_When_Full_Until_Space() {
+		using var w = Create(2, hook: _ => Thread.Sleep(100));
+		w.Start();
+
+		// Fill enough to actually block: buffer cap=2 + one being processed = 3 in flight
+		w.Dispatch(1);
+		w.Dispatch(2);
+		w.Dispatch(3);
+
+		// This 4th dispatch must wait for the handler to free space.
+		var dispatchTask = Task.Run(() => w.Dispatch(4));
+		Assert.That(dispatchTask.Wait(20), Is.False, "dispatch should block until space");
+		Assert.That(await dispatchTask, Is.True);
+
+		w.TryComplete();
+		Assert.That(w.Completion.Wait(2000), Is.True);
+		Assert.That(w.Processed, Is.EqualTo(new[] { 1, 2, 3, 4 }));
+	}
+
 	// A faulting handler is reported to OnError (synchronously) and the worker continues; assert both
 	// that the worker drained the other items AND that OnError recorded the fault.
 	[Test]

@@ -25,7 +25,7 @@ public struct AdditionWorkerHandler : IWorkerHandler<long> {
 		if (!_acc.Pinned) {
 			// Match Disruptor: the consumer thread runs at Highest priority (steers it to a performance core
 			// on heterogeneous CPUs); pin to a CPU too when a custom set was given.
-			ThreadAffinityUtil.PrimeConsumerThread(_consumerCpu);
+			ThreadAffinityUtil.PinCurrentThread(_consumerCpu);
 			_acc.Pinned = true;
 		}
 
@@ -153,7 +153,6 @@ public struct LastWinsConflationHandler : IConflationWorkerHandler<long, LongRef
 			_acc.Pinned = true;
 		}
 
-		_acc.Count++;
 		// Last write wins. Each dispatch carries a fresh reference (the worker's null-clear distinguishes
 		// overrides by identity), and the worker always delivers each key's final pending value during
 		// drain, so LastByKey deterministically ends at each key's last dispatched value.

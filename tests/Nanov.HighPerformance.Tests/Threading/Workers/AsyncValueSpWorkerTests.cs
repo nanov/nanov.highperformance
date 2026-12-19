@@ -8,6 +8,12 @@ using NUnit.Framework;
 public class AsyncValueSpWorkerContractTests : PublishWorkerContractTests {
 	protected override IPublishRecorder Create(int capacity) => new AsyncValueSpWorkerTests.Rec(capacity);
 
+	// The hook runs inside a truly-async tail (Task.Run), so every hooked item crosses the ThreadPool resume.
+	protected override IPublishRecorder Create(int capacity, Action<int>? hook, bool releaseEarly,
+		bool throwOnProcess = false) =>
+		new AsyncValueSpWorkerTests.Rec(capacity, hook is { } h ? v => Task.Run(() => h(v)) : null, releaseEarly,
+			throwOnProcess);
+
 	protected override IPublishWorker<Boxed> CreateClearProbeWorker(ClearProbe probe) =>
 		new Adapter<Boxed, AsyncClearProbeHandler>(new(new AsyncClearProbeHandler(probe), 8));
 
@@ -160,38 +166,6 @@ public class AsyncValueSpWorkerTests {
 	}
 
 	[Test]
-	public void Safety_Net_Release_When_Handler_Doesnt() {
-		using var w = new Rec(2, releaseEarly: false);
-		w.Start();
-
-		for (var i = 0; i < 10; i++) {
-			using var s = w.Publish();
-			s.Event() = i;
-		}
-
-		w.TryComplete();
-		Assert.That(w.Completion.Wait(2000), Is.True);
-		Assert.That(w.Processed, Is.EqualTo(Enumerable.Range(0, 10)));
-	}
-
-	[Test]
-	public void Handler_Throw_Is_Reported_To_OnError_And_Worker_Continues() {
-		using var w = new Rec(4, throwOnProcess: true);
-		w.Start();
-
-		for (var i = 0; i < 5; i++) {
-			using var s = w.Publish();
-			s.Event() = i;
-		}
-
-		w.TryComplete();
-		Assert.That(w.Completion.Wait(2000), Is.True);
-		Assert.That(w.Processed, Is.Empty);
-		Assert.That(w.Errors, Has.Count.EqualTo(5));
-		Assert.That(w.Errors[0], Is.InstanceOf<InvalidOperationException>());
-	}
-
-	[Test]
 	public void Async_Tail_Fault_Is_Reported_To_OnError_And_Worker_Continues() {
 		using var w = new Rec(4, asyncTail: _ => Task.FromException(new InvalidOperationException("tail bang")));
 		w.Start();
@@ -225,18 +199,6 @@ public class AsyncValueSpWorkerTests {
 		Assert.That(w.Completion.IsCompletedSuccessfully, Is.True);
 	}
 
-	[Test]
-	public async Task Cancellation_Stops_The_Worker() {
-		using var w = new Rec(4);
-		using var cts = new CancellationTokenSource();
-		w.Start(cts.Token);
-
-		cts.Cancel();
-		var completed = await Task.WhenAny(w.Completion, Task.Delay(2000));
-		Assert.That(completed, Is.SameAs(w.Completion));
-		Assert.That(w.Completion.IsCanceled, Is.True);
-	}
-
 	// --- Edge-triggered signaling regression guards -------------------------------
 
 	// Like the contract's boundary-churn guard, but every item goes through a truly-async tail so each crosses the ThreadPool async
@@ -257,50 +219,6 @@ public class AsyncValueSpWorkerTests {
 		WorkerTestUtil.AwaitCompletionOrStall(w.Completion, () => WorkerTestUtil.CountOf(w.Processed), n);
 
 		Assert.That(w.Processed.OrderBy(x => x), Is.EqualTo(Enumerable.Range(0, n)));
-	}
-
-	[Test]
-	public async Task Blocking_Producer_Is_Always_Re_Signaled_When_Space_Frees() {
-		using var w = new Rec(2, releaseEarly: false,
-			asyncTail: v => v % 20 == 0 ? Task.Delay(1) : Task.CompletedTask);
-		w.Start();
-
-		const int n = 2_000;
-		await Task.Run(() => {
-			for (var i = 0; i < n; i++) {
-				using var scope = w.Publish();
-				scope.Event() = i;
-			}
-		});
-		w.TryComplete();
-		WorkerTestUtil.AwaitCompletionOrStall(w.Completion, () => WorkerTestUtil.CountOf(w.Processed), n);
-
-		Assert.That(w.Processed, Is.EqualTo(Enumerable.Range(0, n)));
-	}
-
-	[Test]
-	public void Complete_Drains_A_Full_Buffer() {
-		var entered = new ManualResetEventSlim(false);
-		var gate = new ManualResetEventSlim(false);
-		using var w = new Rec(2, releaseEarly: false,
-			asyncTail: v => Task.Run(() => {
-				if (v == 0) {
-					entered.Set();
-					gate.Wait();
-				}
-			}));
-		w.Start();
-
-		using (var s = w.Publish()) s.Event() = 0;
-		Assert.That(entered.Wait(2000), Is.True,
-			"consumer must enter the tail for item 0 before we fill the ring");
-		using (var s = w.Publish()) s.Event() = 1;
-
-		Assert.That(w.TryComplete(), Is.True);
-		gate.Set();
-		WorkerTestUtil.AwaitCompletionOrStall(w.Completion, () => WorkerTestUtil.CountOf(w.Processed), 2);
-
-		Assert.That(w.Processed, Is.EqualTo(new[] { 0, 1 }));
 	}
 
 	private sealed class RecordingState {

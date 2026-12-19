@@ -30,20 +30,12 @@ public sealed class SpWorker<T, THandler> : IDisposable, IWorkerQueue
 	///   (0 = default, <c>max(1, min(32, capacity / 4))</c>). Larger steps mean fewer cross-core writes;
 	///   a producer on a full ring then sees space in larger, rarer chunks.
 	/// </param>
-	/// <param name="overflow">
-	///   Producer-side backlog for <see cref="DispatchDeferred" />, in items (0 = none): when the ring is
-	///   full, items queue here instead of blocking, and move into the ring as one batch once it has room.
-	///   Only a full backlog blocks. The backlog drains only on the producer's calls (<see cref="Flush" />,
-	///   later dispatches), so with it the producer must keep calling <see cref="Flush" /> until
-	///   <see cref="Backlogged" /> is 0, or end with <see cref="FlushAll" />.
-	/// </param>
 	public SpWorker(THandler handler, int capacity, string? threadName = null,
-		ProducerRelease release = ProducerRelease.Eager, int overflow = 0, int releaseEvery = 0) {
+		ProducerRelease release = ProducerRelease.Eager, int releaseEvery = 0) {
 		_handler = handler;
 		_core = new SpRingCore<T>(capacity, threadName ?? $"SpWorker<{typeof(T).Name}>", RunLoop) {
 			BatchedRelease = release == ProducerRelease.Batched
 		};
-		if (overflow > 0) _core.EnableOverflow(overflow);
 		_core.SetReleaseStep(releaseEvery);
 	}
 
@@ -97,20 +89,6 @@ public sealed class SpWorker<T, THandler> : IDisposable, IWorkerQueue
 	///   part of the drain until they are published.
 	/// </summary>
 	public void Flush() => _core.Flush();
-
-	/// <summary>
-	///   Like <see cref="Flush" />, but blocks until the whole backlog is in the ring. Producer thread only.
-	///   False if the worker stopped accepting meanwhile.
-	/// </summary>
-	public bool FlushAll() => _core.FlushAll();
-
-	/// <summary>Items waiting in the producer backlog (not yet in the ring). Producer thread only.</summary>
-	public int Backlogged => _core.Backlogged;
-
-#if WORKER_DIAGNOSTICS
-	/// <summary>Diagnostic builds only: this worker's ring wait / park / wake counters.</summary>
-	public RingDiagnostics Diagnostics => _core.Diagnostics;
-#endif
 
 	private void RunLoop() {
 		try {

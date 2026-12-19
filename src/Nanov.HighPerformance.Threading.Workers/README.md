@@ -20,10 +20,7 @@ Targets **net9.0** and **net10.0**. AOT-compatible, `unsafe`-enabled, zero-alloc
 ## SpWorker — single-producer, dedicated-thread ring-buffer workers
 
 An `SpWorker` is, in effect, *a bounded `Channel<T>` whose single consumer is a dedicated thread
-running your handler* — a bounded-mailbox actor / pipeline stage. A producer hands items to the
-worker; one dedicated background thread pulls them in FIFO order and invokes your handler. Backed
-by a power-of-two ring buffer with edge-triggered `ManualResetEventSlim` signaling: **zero
-per-message allocation**, blocking backpressure, drain-on-complete, and cancellation.
+running your handler*, invoked in FIFO order; each side signals the other only when it is parked.
 
 ### The contract
 
@@ -125,7 +122,6 @@ Constructor options that tune the worker side for throughput:
 | --- | --- | --- |
 | `release` | `ProducerRelease.Eager` | `Eager` frees slots after every item while the producer waits on a full ring, so its wait is one handler long. `Batched` frees them only at the normal pace, so a saturated producer and worker exchange slots in chunks instead of one at a time. |
 | `releaseEvery` | `min(32, capacity/4)` | How many items the worker handles between publishing freed slots (it always publishes at the end of a run). Larger steps mean fewer cross-core writes. |
-| `overflow` | `0` (off) | A producer-side backlog: a full ring queues `DispatchDeferred` items there instead of blocking, and only a full backlog blocks. It drains on the producer's calls, so keep calling `Flush` (or `FlushAll`, which blocks until the backlog is in the ring). |
 
 For a saturated pipeline, `Batched` with a large `releaseEvery` (about half the capacity) measured up to
 2× faster than the defaults at 8 workers. The defaults favor a producer that waits as little as
@@ -185,13 +181,9 @@ All workers implement `IWorkerQueue` — `QueuedApprox` (≈ `Tail − Head`, lo
 
 ### Performance notes
 
-- Zero per-message allocation after construction (the ring is allocated once).
-- Devirtualized struct handlers; the producer/consumer fast paths are inlined, the cold parking
-  loops are not (fast/slow split).
-- Composition over an internal `SpRingCore<T>` — the cores are not part of the public API; only the
-  six workers, their handler interfaces, `PublishScope<T>`/`HandleScope<T>`, `IWorkerQueue` and
-  `ProducerRelease` are public (plus `RingDiagnostics` in `-p:WorkerDiagnostics=true` builds: wait,
-  park and wake counters per ring, compiled out of normal builds).
+- The ring is allocated once, at construction.
+- Struct handlers are devirtualized; the producer/consumer fast paths are inlined, the cold parking
+  loops are not.
 
 ---
 
@@ -205,12 +197,6 @@ stranded newer value. This is a conflation queue (LMAX/Aeron territory): exactly
 "latest price per instrument", "newest state per entity", or any feed where a slow consumer should skip
 stale updates rather than fall behind. (For *combining* per key — sum/merge with exactly-once — use
 `CoalescingSpWorker`.)
-
-It is the **last-wins twin of `CoalescingSpWorker`** and shares its two structures: a producer-private
-map of stable per-key cells plus a `SpRingCore<int>` ring carrying dirty cell indices. The producer
-overwrites a key's cell value (a single atomic reference write) and flips a 3-state presence flag; the
-consumer drains the dirty ring, reading the latest value per cell. No bespoke core, no value-carrying
-override ring.
 
 ### Contract & constraints
 
@@ -267,7 +253,6 @@ w.TryComplete();
 await w.Completion;
 ```
 
-Lifecycle, errors, and telemetry (`IWorkerQueue`) are identical to the rest of the family.
 Benchmarked against the idiomatic `ConcurrentDictionary`-latest + `Channel<key>` baseline it runs
 ~2–5× faster at ~0.4× the allocation, and at/below its coalescing twin on pure throughput.
 

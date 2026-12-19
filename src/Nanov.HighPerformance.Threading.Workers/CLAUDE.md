@@ -63,9 +63,6 @@ unchanged; only the bound coarsens to one release step). The actor hosts use Bat
 capacity/2 (see `memory.md`). Slots are still copied out / cleared per item (`TryTake` /
 `ReleaseDeferred`). Rules that keep this safe — don't break them:
 
-- **Producer backlog (`SpWorker(overflow:)`, opt-in):** producer-private, pumped only on producer
-  calls. FIFO holds because every `_p.CachedHead` refresh is followed by a pump (asserted in
-  `TryEnqueueDeferred`). Regression net: `ProducerBacklogTests`.
 - **Flush at every run boundary, before every re-claim/park.** An empty ring must imply everything
   is published, or producer and consumer deadlock on stale state. `TryClaimRun` /
   `WaitForItemAsync` are only ever reached with the batch flushed.
@@ -90,8 +87,7 @@ Regression net: `BatchedReleaseTests` (+ `SignalingStressTests` for the park chu
   can't derive from an internal base (CS0060), and we deliberately keep the cores internal. Public
   surface: the six workers (the four FIFO + `ConflationSpWorker` + `CoalescingSpWorker`), their handler
   interfaces (the four `IWorkerHandler` + `IConflationWorkerHandler` + `ICoalescingWorkerHandler`),
-  `PublishScope<T>`, `HandleScope<T>`, `IWorkerQueue`, `ProducerRelease` (+ `RingDiagnostics`, only
-  in `WORKER_DIAGNOSTICS` builds). Keep it tight.
+  `PublishScope<T>`, `HandleScope<T>`, `IWorkerQueue`, `ProducerRelease`. Keep it tight.
 - **Devirtualized struct handlers.** Workers are `…<T, THandler> where THandler : struct,
   I…Handler<T>`. Per-item `Handle`/`OnError`/`OnCompleted` go through the struct field so the JIT
   inlines them. Never store the handler as an interface reference or call it virtually.
@@ -124,16 +120,10 @@ Regression net: `BatchedReleaseTests` (+ `SignalingStressTests` for the park chu
 - **Value-worker slot clearing is handler-driven, not `= default`.** The value handlers
   (`IValueWorkerHandler` / `IAsyncValueWorkerHandler`) carry a `void Clear(ref T value)` that runs on
   **every** slot release — early (`HandleScope.Release` called mid-`Handle`, e.g. to free the slot for a
-  long-running task) *or* the loop's auto-release — via `SpRingCore.ClearAndAdvanceHead` (one call from
-  `Release`: clear then `AdvanceHead`). It replaced the old whole-struct `slot = default` (a wide write
-  that defeated the zero-copy point); the handler nulls just its reference fields / returns pooled
-  buffers. Reaching the (THandler-typed) `Clear` from the THandler-erased core/scope is the job of the
-  tiny `SlotCleaner<T>` struct (`Internal/SlotCleaner.cs`): a GC-tracked `object` holder (the worker) +
-  a `delegate*` to a **static** trampoline the worker supplies (`&ClearTrampoline`, which `Unsafe.As`-es
-  the holder back to the closed worker type and calls `_handler.Clear`). Nothing is a raw pointer into
-  the GC heap, so it survives compaction; the only `unsafe` lives in `SlotCleaner` + each worker's
-  one-line `MakeCleaner`. Copy workers never bind a cleaner (`Clear` no-ops) and never create a scope.
-  Don't reintroduce the `IsReferenceOrContainsReferences<T>` `= default` clear.
+  long-running task) *or* the loop's auto-release. The core reaches it through `SlotCleaner<T>`
+  (`Internal/SlotCleaner.cs`, mechanism in its XML doc). Copy workers never bind a cleaner. Don't
+  reintroduce the whole-struct `IsReferenceOrContainsReferences<T>` `= default` clear: it's a wide
+  write that defeats the zero-copy point.
 - **Sync vs async use two different core paths — don't cross them.**
   - *Sync* (`SpWorker` / `ValueSpWorker`): dedicated-thread core ctor
     (`new SpRingCore<T>(capacity, threadName, runLoop)`), blocking run-claim consumer (`TryClaimRun`
@@ -144,14 +134,12 @@ Regression net: `BatchedReleaseTests` (+ `SignalingStressTests` for the park chu
     ctor (`new SpRingCore<T>(capacity)`), `TryClaimRunNow` (non-blocking run-claim — the no-park twin
     of `TryClaimRun`; drain `[head, available)` with `TryTake` (copy) / `HandleScope`+`ReleaseDeferred`
     (value) per item under the batched head publish, one `_idx.Tail` read per run, then re-claim), and
-    `WaitForItemAsync`. (This replaced the
-    old per-item `TryClaimNow`/`TryDequeueNow`, which read `_idx.Tail` every item; the run-claim mirrors
-    the sync consumer's batching for the sync-completing-handler case.) The continuation resumes on the
-    pool — no thread parked per `await` — so it
+    `WaitForItemAsync`. Don't go back to a per-item claim/dequeue that reads `_idx.Tail` every item.
+    The continuation resumes on the pool — no thread parked per `await` — so it
     matches/beats `Channel<T>` for truly-async serial handlers. The scope worker reads + `Release()`s
     the `HandleScope` **synchronously before any await** (ref struct can't cross await); `Dispose`
-    is `_core.Dispose()`: `SignalStop()`, join the loop task (`StartLoop` keeps it), free the events. (We removed the old dedicated-thread
-    async workers and their `_processDoneEvt` rendezvous — don't reintroduce them.)
+    is `_core.Dispose()`: `SignalStop()`, join the loop task (`StartLoop` keeps it), free the events. Don't reintroduce
+    dedicated-thread async workers or a `_processDoneEvt`-style rendezvous.
   - *EC suppression:* `Start` → `SpRingCore.StartLoop` wraps the `Task.Run` in `ExecutionContext.SuppressFlow()` so the loop
     runs with a clean EC — the start-caller's `AsyncLocal`/`Activity.Current` is captured once at
     `Start` and would otherwise wrongly wrap *every* handler invocation. Items are decoupled; per-item
@@ -165,32 +153,13 @@ Regression net: `BatchedReleaseTests` (+ `SignalingStressTests` for the park chu
   returns a struct `ValueTask<bool>` (completed-true item available / completed-false stop-or-drained
   / the `AsyncAutoResetEvent`'s pending wait, result `true` = "woke" → the loop re-checks). The
   `AsyncAutoResetEvent` is a reused, **lock-free** `IValueTaskSource<bool>` (single state machine over
-  one `_continuation` field + a sentinel; set on the empty→non-empty edge by `CommitTail` when
-  `_itemReadyAsync != null`, and by `SignalStop`/`TryComplete`). Making `WaitForItemAsync` `async` again would box a state machine per
+  one `_continuation` field + a sentinel; set by `CommitTail` when `ConsumerParked` is up, and by
+  `SignalStop`/`TryComplete`). Making `WaitForItemAsync` `async` again would box a state machine per
   empty wait — don't. The only per-loop allocation left is `RunLoopAsync`'s one-time box; per-item
   handler state-machine boxing (when the handler genuinely suspends) is inherent to async and the
   channel pays it too.
-  - `AsyncAutoResetEvent` is **lock-free**: a single state machine over one `_continuation` field
-    (sentinel `s_signaled`), resolved by `Interlocked.CompareExchange`, modeled on the BCL's
-    `AsyncOperation` / `SocketAsyncEventArgs`. **Do not** go back to the earlier `MRVTSC` + external
-    `_signaled`/`_waiting` latch: those are two state machines with a desync **seam** that lost a
-    wakeup under cap-2 churn (consistent hang). The single-field design has no seam. It also
-    implements `IThreadPoolWorkItem` and queues **itself** (reused) to resume the waiter, so the
-    suspend→wake path allocates nothing (no per-wake delegate/work-item wrapper). Contract: **single
-    serial waiter** + **multiple concurrent setters**; the resume runs on the ThreadPool without
-    EC/scheduler capture (fine — the loop suppresses EC and uses `ConfigureAwait(false)`). Covered by
-    `AsyncAutoResetEventTests` (unit + edge-gated 1M lost-wakeup stress + a per-cycle alloc guard);
-    don't regress it.
-    - **Claim-reset-to-null invariant:** every `Set` is delivered as either a **latch** or a
-      **schedule** — never dropped. When `Set` claims a registered waiter it CASes `_continuation` back
-      to **`null`** (not `s_signaled`) before scheduling, so a concurrent/subsequent `Set` sees `null`
-      and latches a *fresh* `s_signaled` for the next cycle instead of collapsing into the one being
-      delivered (the earlier "leave `s_signaled` until `GetResult` resets it" form dropped that
-      concurrent setter's signal — a real lost-wakeup; `Second_Set_While_Claiming_A_Waiter_Survives_As_A_Latch`
-      guards it). Consequently `GetResult` must **not** touch `_continuation` (it can't tell a leftover
-      duplicate from a fresh concurrent latch). All transitions are `Interlocked.CompareExchange` —
-      **no blind `Volatile.Write`** (weak-memory-safe). This fixes signal-*drop*; it does **not** fix a
-      signal that's never *sent* — that's the StoreLoad fence work above, in `SpRingCore`.
+  - `AsyncAutoResetEvent` is a lock-free single-waiter event; its invariants live in its XML doc
+    (`Internal/AsyncAutoResetEvent.cs`). Regression net: `AsyncAutoResetEventTests`.
 
 ## DEBUG-only producer overlap guard
 

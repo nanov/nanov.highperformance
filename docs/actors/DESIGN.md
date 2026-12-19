@@ -154,9 +154,8 @@ slower. 64 is too small to batch under load. Deep rings also hurt balanced place
 key stays in flight longer, so it stays pinned to one worker. With server GC the GC difference mostly
 disappears.
 
-An opt-in producer-side backlog (`SpWorker(overflow:)`) exists: a full ring queues messages on the
-sender's side and moves them over in one batch. Under sustained overload it measured the same as a bigger
-ring, so the hosts don't use it.
+A producer-side backlog (a full ring queues messages on the sender's side and moves them over in one
+batch) measured the same as a bigger ring under sustained overload, so it was removed.
 
 ### 5.4 Messages and memory
 

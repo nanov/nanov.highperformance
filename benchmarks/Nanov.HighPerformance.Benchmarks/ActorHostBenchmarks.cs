@@ -20,9 +20,8 @@ using Nanov.HighPerformance.Threading.Workers;
 //
 //  Systems, same key → worker routing (ActorHost.WorkerOf):
 //    • RawSpWorkers   — floor: SpWorkers, state in a per-worker long[] indexed by key (no map).
-//    • ActorHost      — the actor building block, Tell per message (each message published on its own).
 //    • ActorHostBatched — TellDeferred per message + Flush every PollBatch messages: a bounded source poll.
-//                      Workers get runs instead of single messages.
+//                      Workers get runs instead of single messages. (Tell per message lost to it; see memory.md.)
 //  (An earlier run also had SpWorkers + Dictionary: within noise of the others, so the map isn't the cost.)
 //
 //  Built once per case; every actor touched once before measuring, so thread start-up and first-touch
@@ -170,7 +169,7 @@ public class ActorHostBenchmarks {
 
 	// --- ActorHost ---------------------------------------------------------------------------------
 
-	[GlobalSetup(Targets = new[] { nameof(ActorHost), nameof(ActorHostBatched) })]
+	[GlobalSetup(Target = nameof(ActorHostBatched))]
 	public void SetupHost() {
 		Prepare();
 		_host = new(new AccountActor(_end), Workers, Capacity);
@@ -182,24 +181,11 @@ public class ActorHostBenchmarks {
 		_end.WaitFor(_endKeys.Length);
 	}
 
-	[GlobalCleanup(Targets = new[] { nameof(ActorHost), nameof(ActorHostBatched) })]
+	[GlobalCleanup(Target = nameof(ActorHostBatched))]
 	public void CleanupHost() {
 		_host!.TryComplete();
 		_host.Completion.Wait();
 		_host.Dispose();
-	}
-
-	[Benchmark(OperationsPerInvoke = Messages)]
-	public long ActorHost() {
-		var host = _host!;
-		var seq = _sequence;
-		var target = _end.Seen + _endKeys.Length;
-		for (var i = 0; i < seq.Length; i++)
-			host.Tell(seq[i], new Deposit(1));
-		foreach (var key in _endKeys)
-			host.Tell(key, new Deposit(0, End: true));
-		_end.WaitFor(target);
-		return target;
 	}
 
 	[Benchmark(OperationsPerInvoke = Messages)]

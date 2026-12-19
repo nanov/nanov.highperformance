@@ -10,12 +10,6 @@
     <EnforceCodeStyleInBuild>true</EnforceCodeStyleInBuild>
   </PropertyGroup>
 
-  <!-- Diagnostic builds only (dotnet build -p:WorkerDiagnostics=true): ring wait/park/wake counters.
-       Compiled out of every normal build; never ship with it on. -->
-  <PropertyGroup Condition="'$(WorkerDiagnostics)' == 'true'">
-    <DefineConstants>$(DefineConstants);WORKER_DIAGNOSTICS</DefineConstants>
-  </PropertyGroup>
-
   <!-- Central version management — the produced assembly / package version for every project.
        Bump VersionPrefix here; CI can append a prerelease label via VersionSuffix. -->
   <PropertyGroup>

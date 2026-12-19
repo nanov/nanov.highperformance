@@ -14,13 +14,13 @@ using System.Threading;
 /// </summary>
 public static class ThreadAffinityUtil {
 	/// <summary>
-	///   Pin the current thread to <paramref name="cpu" /> (if non-null) and set <paramref name="priority" />,
-	///   returning a scope that restores the previous priority / clears the pin on dispose. Pass a null
-	///   <paramref name="cpu" /> to set priority only.
+	///   Pin the current thread to <paramref name="cpu" /> (if non-null) and raise it to
+	///   <see cref="ThreadPriority.Highest" />, returning a scope that restores the previous priority / clears
+	///   the pin on dispose. Pass a null <paramref name="cpu" /> to set priority only.
 	/// </summary>
-	public static Scope SetThreadAffinity(int? cpu, ThreadPriority priority = ThreadPriority.Highest) {
+	public static Scope SetThreadAffinity(int? cpu) {
 		var previousPriority = Thread.CurrentThread.Priority;
-		Thread.CurrentThread.Priority = priority;
+		Thread.CurrentThread.Priority = ThreadPriority.Highest;
 
 		if (cpu is not { } cpuIndex)
 			return new Scope(previousPriority, false);
@@ -30,23 +30,13 @@ public static class ThreadAffinityUtil {
 	}
 
 	/// <summary>
-	///   Pin the current thread to <paramref name="cpu" /> and bump priority, WITHOUT a restore scope —
-	///   for a dedicated worker thread that is pinned for its whole life (the pin dies with the thread).
-	///   Call it from the worker handler on its first invocation.
-	/// </summary>
-	public static void PinCurrentThread(int cpu, ThreadPriority priority = ThreadPriority.Highest) {
-		Thread.CurrentThread.Priority = priority;
-		TryPin(cpu);
-	}
-
-	/// <summary>
-	///   Prepare a consumer thread for a perf run the way Disruptor does: always raise priority to
+	///   Prepare a dedicated thread for a perf run the way Disruptor does: always raise priority to
 	///   <see cref="ThreadPriority.Highest" /> (steers it to a performance core on heterogeneous CPUs), and
-	///   pin to <paramref name="cpu" /> when a custom CPU set was supplied. No restore scope — the worker
-	///   thread is primed for its whole life.
+	///   pin to <paramref name="cpu" /> when non-null. No restore scope — the thread is primed for its whole
+	///   life (the pin dies with it). Call it from the worker handler on its first invocation.
 	/// </summary>
-	public static void PrimeConsumerThread(int? cpu, ThreadPriority priority = ThreadPriority.Highest) {
-		Thread.CurrentThread.Priority = priority;
+	public static void PinCurrentThread(int? cpu) {
+		Thread.CurrentThread.Priority = ThreadPriority.Highest;
 		if (cpu is { } cpuIndex)
 			TryPin(cpuIndex);
 	}

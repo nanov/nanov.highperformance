@@ -25,28 +25,6 @@ public class SpWorkerTests {
 	}
 
 	[Test]
-	public async Task Dispatch_Blocks_When_Full_Until_Space() {
-		using var w = new Rec(2, TimeSpan.FromMilliseconds(100));
-		w.Start();
-
-		// Fill enough to actually block: buffer cap=2 + one being processed = 3 in flight
-		w.Dispatch(1);
-		w.Dispatch(2);
-		w.Dispatch(3);
-
-		// This 4th dispatch must wait for Process to free space.
-		var dispatchTask = Task.Run(() => w.Dispatch(4));
-		var completedImmediately = dispatchTask.Wait(20);
-		Assert.That(completedImmediately, Is.False, "dispatch should block until space");
-
-		Assert.That(await dispatchTask, Is.True);
-
-		w.TryComplete();
-		Assert.That(w.Completion.Wait(2000), Is.True);
-		Assert.That(w.Processed, Is.EqualTo(new[] { 1, 2, 3, 4 }));
-	}
-
-	[Test]
 	public void TryComplete_Drains_Remaining_And_Completes_Normally() {
 		using var w = new Rec(16);
 		w.Start();
@@ -64,24 +42,6 @@ public class SpWorkerTests {
 		w.Start();
 		w.Dispose();
 		Assert.That(w.Dispatch(42), Is.False);
-	}
-
-	[Test]
-	public void Cancellation_Stops_Worker_And_Completion_Is_Cancelled() {
-		using var w = new Rec(16, TimeSpan.FromMilliseconds(50));
-		using var cts = new CancellationTokenSource();
-		w.Start(cts.Token);
-		for (var i = 0; i < 100; i++) w.Dispatch(i);
-
-		Thread.Sleep(80); // let a couple finish
-		cts.Cancel();
-
-		var agg = Assert.Throws<AggregateException>(() => w.Completion.Wait(2000));
-		Assert.That(agg!.InnerException, Is.InstanceOf<OperationCanceledException>());
-
-		Assert.That(w.Processed, Has.Count.LessThan(100));
-		Assert.That(w.CompletedWith, Has.Count.EqualTo(1));
-		Assert.That(w.CompletedWith[0], Is.InstanceOf<OperationCanceledException>());
 	}
 
 	// Gate the consumer inside item 0's hook while the ring fills to capacity, then release: the
@@ -281,18 +241,15 @@ public class SpWorkerTests {
 
 	private readonly struct RecordingHandler : IWorkerHandler<int> {
 		private readonly RecordingState _state;
-		private readonly TimeSpan _processDelay;
 		private readonly Action<int>? _hook;
 
-		public RecordingHandler(RecordingState state, TimeSpan processDelay, Action<int>? hook) {
+		public RecordingHandler(RecordingState state, Action<int>? hook) {
 			_state = state;
-			_processDelay = processDelay;
 			_hook = hook;
 		}
 
 		public void Handle(int item) {
 			_hook?.Invoke(item);
-			if (_processDelay > TimeSpan.Zero) Thread.Sleep(_processDelay);
 			lock (_state.Processed) _state.Processed.Add(item);
 		}
 
@@ -316,8 +273,8 @@ public class SpWorkerTests {
 		private readonly SpWorker<int, RecordingHandler> _worker;
 		private readonly RecordingState _state = new();
 
-		public Rec(int capacity, TimeSpan processDelay = default, Action<int>? hook = null) =>
-			_worker = new SpWorker<int, RecordingHandler>(new RecordingHandler(_state, processDelay, hook), capacity);
+		public Rec(int capacity, Action<int>? hook = null) =>
+			_worker = new SpWorker<int, RecordingHandler>(new RecordingHandler(_state, hook), capacity);
 
 		public List<int> BatchEnds => _state.BatchEnds;
 		public List<int> Processed => _state.Processed;

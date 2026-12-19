@@ -5,6 +5,12 @@ using System.Runtime.CompilerServices;
 using Nanov.HighPerformance.Threading.Workers;
 using NUnit.Framework;
 
+[TestFixture]
+public class ConflationSpWorkerContractTests : KeyedWorkerContractTests {
+	protected override IKeyedRecorder Create(int capacity, Action<int>? hook = null) =>
+		new ConflationSpWorkerTests.Rec(capacity, hook);
+}
+
 // ConflationSpWorker is last-wins by plain override (no merge or drop callback): re-dispatching a queued
 // key overrides its value in place, keeping its position, and the consumer sees only the latest value.
 [TestFixture]
@@ -25,18 +31,15 @@ public class ConflationSpWorkerTests {
 
 	private readonly struct LatestHandler : IConflationWorkerHandler<int, Boxed> {
 		private readonly RecordingState _state;
-		private readonly TimeSpan _delay;
 		private readonly Action<int>? _hook;
 
-		public LatestHandler(RecordingState state, TimeSpan delay, Action<int>? hook) {
+		public LatestHandler(RecordingState state, Action<int>? hook) {
 			_state = state;
-			_delay = delay;
 			_hook = hook;
 		}
 
 		public void Handle(int key, Boxed value) {
 			_hook?.Invoke(key);
-			if (_delay > TimeSpan.Zero) Thread.Sleep(_delay);
 			lock (_state.Processed) _state.Processed.Add((key, value.Value));
 		}
 
@@ -49,21 +52,26 @@ public class ConflationSpWorkerTests {
 		}
 	}
 
-	private sealed class Rec : IDisposable {
+	internal sealed class Rec : IKeyedRecorder {
 		private readonly ConflationSpWorker<int, Boxed, LatestHandler> _worker;
 		private readonly RecordingState _state = new();
 
-		public Rec(int capacity, TimeSpan delay = default, Action<int>? hook = null) =>
-			_worker = new ConflationSpWorker<int, Boxed, LatestHandler>(new LatestHandler(_state, delay, hook), capacity);
+		public Rec(int capacity, Action<int>? hook = null) =>
+			_worker = new ConflationSpWorker<int, Boxed, LatestHandler>(new LatestHandler(_state, hook), capacity);
 
 		public List<(int Key, int Value)> Processed => _state.Processed;
+
+		public List<(int Key, long Value)> Delivered {
+			get { lock (_state.Processed) return _state.Processed.Select(p => (p.Key, (long)p.Value)).ToList(); }
+		}
+
 		public List<Exception> Errors => _state.Errors;
 		public List<Exception?> CompletedWith => _state.CompletedWith;
 		public Task Completion => _worker.Completion;
 
 		public void Start(CancellationToken ct = default) => _worker.Start(ct);
 		public bool Dispatch(int key, int value) => _worker.Dispatch(key, new Boxed(value));
-		public bool TryComplete(Exception? ex = null) => _worker.TryComplete(ex);
+		public bool TryComplete(Exception? exception = null) => _worker.TryComplete(exception);
 		public void Dispose() => _worker.Dispose();
 	}
 
@@ -117,62 +125,6 @@ public class ConflationSpWorkerTests {
 
 		// key 1 kept its position (before key 2) and carries the LATEST value 102.
 		Assert.That(w.Processed, Is.EqualTo(new[] { (0, 0), (1, 102), (2, 200) }));
-	}
-
-	[Test]
-	public void TryComplete_Drains_And_Completes_Normally() {
-		using var w = new Rec(16);
-		w.Start();
-		for (var i = 0; i < 40; i++) w.Dispatch(i, i);
-		Assert.That(w.TryComplete(), Is.True);
-		WorkerTestUtil.AwaitCompletionOrStall(w.Completion, () => WorkerTestUtil.CountOf(w.Processed), 40);
-		Assert.That(w.Processed, Has.Count.EqualTo(40));
-		Assert.That(w.CompletedWith, Has.Count.EqualTo(1));
-		Assert.That(w.CompletedWith[0], Is.Null);
-	}
-
-	[Test]
-	public void Dispatch_After_Complete_Returns_False() {
-		using var w = new Rec(8);
-		w.Start();
-		w.TryComplete();
-		Assert.That(w.Completion.Wait(2000), Is.True);
-		Assert.That(w.Dispatch(1, 1), Is.False);
-	}
-
-	[Test]
-	public void Handler_Exception_Is_Reported_To_OnError_And_Worker_Continues() {
-		using var w = new Rec(8, hook: k => {
-			if (k == 2) throw new InvalidOperationException("handler failed");
-		});
-		w.Start();
-		for (var i = 0; i < 5; i++) w.Dispatch(i, i);
-		w.TryComplete();
-		WorkerTestUtil.AwaitCompletionOrStall(w.Completion, () => WorkerTestUtil.CountOf(w.Processed), 4);
-		Assert.That(w.Processed.Select(p => p.Key), Is.SupersetOf(new[] { 0, 1, 3, 4 }));
-		Assert.That(w.Errors, Has.Count.EqualTo(1));
-		Assert.That(w.Errors[0], Is.InstanceOf<InvalidOperationException>());
-	}
-
-	[Test]
-	public void Cancellation_Stops_And_Completion_Is_Cancelled() {
-		using var w = new Rec(16, TimeSpan.FromMilliseconds(50));
-		using var cts = new CancellationTokenSource();
-		w.Start(cts.Token);
-		for (var i = 0; i < 100; i++) w.Dispatch(i, i);
-		Thread.Sleep(80);
-		cts.Cancel();
-		var agg = Assert.Throws<AggregateException>(() => w.Completion.Wait(2000));
-		Assert.That(agg!.InnerException, Is.InstanceOf<OperationCanceledException>());
-		Assert.That(w.CompletedWith[0], Is.InstanceOf<OperationCanceledException>());
-	}
-
-	[Test]
-	public void Dispose_Is_Idempotent() {
-		var w = new Rec(8);
-		w.Start();
-		w.Dispose();
-		Assert.DoesNotThrow(() => w.Dispose());
 	}
 
 	// Distinct-key flood with a stall watchdog — a dropped wakeup plateaus progress and fails fast.
