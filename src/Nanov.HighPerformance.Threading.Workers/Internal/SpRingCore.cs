@@ -27,20 +27,37 @@ using System.Threading;
 ///     reserves+commits slots; the single consumer is the only writer of <c>_idx.Head</c>. Wakeups
 ///     are gated by parked-waiter flags, not by re-deriving the empty/full edge from the other
 ///     side's index: a waiter raises its flag (<c>_idx.ConsumerParked</c> / <c>_idx.ProducerParked</c>)
-///     when it ENTERS its slow path and clears it on exit; the opposite side signals only when the
-///     flag is up. A signal may be SPURIOUS, never LOST: the flag goes up before the waiter's final
-///     recheck of the other index, and that recheck is ordered after the flag write — by a full
-///     fence before every kernel park (sync, cold) or by the <c>WaitAsync</c> CAS in
-///     arm-then-recheck (async) — so either the committer sees the flag, or the waiter sees the
-///     fresh index and never parks. On the sync side, where <c>CommitTail</c> pays no per-commit
-///     fence, the consumer's ~200-iteration spin re-reading the index is the load-bearing mask for
-///     the store-buffer window (not merely additional insurance); the async consumer has no spin phase, so
-///     the async branch of <c>CommitTail</c> keeps a per-commit <c>Interlocked.MemoryBarrier()</c>
-///     (StoreLoad — <c>Volatile</c> release/acquire does not order a store before a subsequent load
-///     of a different location on ARM64). Shutdown rides <c>volatile _stop</c> / <c>_completed</c>;
-///     <c>SignalStop</c>/<c>TryComplete</c> Set every event UNCONDITIONALLY (never flag-gated) and
-///     both slow paths recheck them before every park. WARNING: a second concurrent producer, or
-///     advancing <c>_idx.Head</c> off the worker thread, breaks this and hangs silently.
+///     on its way to a park and clears it when it leaves its slow path; the opposite side signals only
+///     when the flag is up. A signal may be SPURIOUS, never LOST: the flag goes up before the waiter's
+///     final recheck of the other index, and that recheck sees every commit whose flag read missed the
+///     flag.
+///   </para>
+///   <para>
+///     SYNC WAITERS (<see cref="WaitForItemSlow" />, <see cref="WaitForSpaceSlow" />) spin in two
+///     phases. The first <c>SpinThreshold - GuardSpins</c> polls are QUIET: flag down, so the other side
+///     pays no event <c>Set</c> and no flag-line miss for a waiter that is only spinning (a consumer
+///     that keeps up with its producer, a producer that waits for the next release step). Then the
+///     waiter raises its flag and runs <c>GuardSpins</c> GUARD polls, each re-reading the index, then a
+///     full fence, a final recheck, and the kernel park. The committer (<c>CommitTail</c> /
+///     <c>PublishHead</c>) stores its index, runs a full fence, then reads the flag. That is a Dekker
+///     pair with the waiter's flag store, fence, recheck: either the committer's read sees the flag and
+///     Sets (possibly spuriously, while the waiter is still in its guard phase: the events latch), or
+///     the waiter's final recheck sees the new index and it does not park. The proof does not depend on
+///     how long anyone spins; the two phases are a throughput choice (measured, see memory.md), and
+///     the guard phase only decides how early the other side starts paying Sets (and, with
+///     <see cref="ProducerRelease.Eager" />, per-item releases). The flag stays up across a kernel
+///     wake that finds nothing (a latched or shutdown Set): the waiter redoes the guard phase only.
+///     <c>CommitTail</c> pays one fence per commit (per item for <c>Dispatch</c>, per run for
+///     <c>Flush</c>); <c>PublishHead</c> one per release step. (<c>Volatile</c> release/acquire does not
+///     order a store before a later load of a different location on ARM64, hence the full fence.)
+///   </para>
+///   <para>
+///     The ASYNC consumer has no spin phase: it raises its flag and its <c>WaitAsync</c> CAS is the
+///     fence before the recheck (arm-then-recheck), against the same fenced <c>CommitTail</c>. The
+///     waiter-side fence before each sync kernel park stays. Shutdown rides <c>volatile _stop</c> /
+///     <c>_completed</c>; <c>SignalStop</c>/<c>TryComplete</c> Set every event UNCONDITIONALLY (never
+///     flag-gated) and both slow paths recheck them before every park. WARNING: a second concurrent
+///     producer, or advancing <c>_idx.Head</c> off the worker thread, breaks this and hangs silently.
 ///   </para>
 /// </summary>
 internal sealed class SpRingCore<T> : IDisposable {
@@ -49,6 +66,14 @@ internal sealed class SpRingCore<T> : IDisposable {
 	///   Reduces syscall overhead for bursty traffic at the cost of CPU during idle.
 	/// </summary>
 	private const int SpinThreshold = 200;
+
+	/// <summary>
+	///   The last this-many of the <see cref="SpinThreshold" /> polls run with the waiter's parked flag
+	///   up (the guard phase of SIGNALING INVARIANT); the polls before them run with it down. A throughput
+	///   choice, not part of the wake proof (the committers fence): it sets how early the other side
+	///   starts paying Sets. 100 x <c>Thread.SpinWait(10)</c> is about 37 us.
+	/// </summary>
+	private const int GuardSpins = 100;
 
 	internal readonly T[] _buffer;
 	internal readonly int _mask;
@@ -61,6 +86,7 @@ internal sealed class SpRingCore<T> : IDisposable {
 	private readonly TaskCompletionSource _completionTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
 	private readonly Thread? _thread; // null in ThreadPool-async mode (the worker drives an async loop instead)
 	private volatile bool _completed; // soft stop (Complete) — drain remaining
+	private int _completeClaimed; // TryComplete's CAS: exactly one caller wins
 	private Exception? _completeException;
 	private CancellationToken _ct;
 	private CancellationTokenRegistration _ctRegistration;
@@ -173,8 +199,9 @@ internal sealed class SpRingCore<T> : IDisposable {
 		_itemReadyAsync?.Set();
 	}
 
+	// One winner: concurrent callers race on the CAS, not on _completed.
 	internal bool TryComplete(Exception? exception) {
-		if (_completed) return false;
+		if (Interlocked.CompareExchange(ref _completeClaimed, 1, 0) != 0) return false;
 		_completeException = exception;
 		_completed = true;
 		_itemEvt.Set();
@@ -251,25 +278,19 @@ internal sealed class SpRingCore<T> : IDisposable {
 		Volatile.Write(ref _idx.Tail, tail + 1);
 		// Parked-flag signaling: wake the consumer only when its parked flag is up, instead of
 		// re-deriving the empty→non-empty edge from a per-commit cross-core read of _idx.Head. The
-		// flag's line changes only on slow-path entry/exit, so this read stays warm while the consumer
-		// is running. A signal may be SPURIOUS (flag up = consumer still in its spin phase — harmless,
-		// the events latch), never LOST: the consumer raises the flag BEFORE its spin-guarded (sync) /
-		// fenced (async) final recheck of _idx.Tail. See SIGNALING INVARIANT.
-		if (_itemReadyAsync is null) {
-			// Sync consumer: no per-commit fence. The flag goes up before WaitForItemSlow's whole
-			// ~200-iteration spin phase (which re-reads _idx.Tail), so a commit whose — possibly
-			// store-buffer-hoisted — flag read missed the flag has its Tail store visible long before
-			// the consumer's fenced pre-park recheck.
-			if (Volatile.Read(ref _idx.ConsumerParked) != 0)
-				_itemEvt.Set();
-		} else {
-			// Async consumer parks without a spin phase, so the Dekker window is real: the full fence
-			// makes the Tail publish globally visible before the flag read, paired with the
-			// arm-then-recheck in WaitForItemAsync (whose WaitAsync CAS is the consumer-side fence).
-			Interlocked.MemoryBarrier();
-			if (Volatile.Read(ref _idx.ConsumerParked) != 0)
-				_itemReadyAsync.Set();
-		}
+		// flag's line changes only when the consumer nears a park, so this read stays warm while the
+		// consumer is running or in its quiet spin phase. The full fence orders the Tail store before
+		// the flag read (StoreLoad; Volatile alone does not on ARM64). The consumer stores its flag,
+		// fences, then rechecks Tail (WaitForItemSlow before the kernel park; WaitForItemAsync through
+		// the WaitAsync CAS). So either this read sees the flag and Sets (possibly spuriously: the
+		// events latch), or the consumer's recheck sees the new Tail and doesn't park. See SIGNALING
+		// INVARIANT. One fence per commit: per item for Dispatch, per run for Flush.
+		Interlocked.MemoryBarrier();
+		if (Volatile.Read(ref _idx.ConsumerParked) == 0) return;
+		if (_itemReadyAsync is null)
+			_itemEvt.Set();
+		else
+			_itemReadyAsync.Set();
 	}
 
 	/// <summary>Reserve + write + commit in one shot (copy-based producers). False if not accepting.</summary>
@@ -445,17 +466,22 @@ internal sealed class SpRingCore<T> : IDisposable {
 	[MethodImpl(MethodImplOptions.AggressiveInlining)]
 	internal void PublishHead(int nextHead) {
 		Volatile.Write(ref _idx.Head, nextHead);
-		if (Volatile.Read(ref _idx.ProducerParked) != 0) {
+		// Full fence: the Head store before the flag read, the mirror of CommitTail against the
+		// producer's flag store, fence and recheck in WaitForSpaceSlow. Paid per release step.
+		Interlocked.MemoryBarrier();
+		if (Volatile.Read(ref _idx.ProducerParked) != 0)
 			_spaceEvt.Set();
-		}
 	}
 
 	/// <summary>
-	///   Flush policy for the batched release: publish every <c>_flushThreshold</c> deferred items, or —
-	///   with <see cref="ProducerRelease.Eager" /> — immediately when the producer is parked (warm-line
-	///   read, checked per item), so a blocked producer waits on one handler, not the batch. With
-	///   <see cref="ProducerRelease.Batched" /> the parked producer is still woken by the next flush
-	///   (PublishHead reads the flag), at most <c>_flushThreshold</c> items later or at the run end.
+	///   Flush policy for the batched release: publish every <c>_releaseStep</c> deferred items, or —
+	///   with <see cref="ProducerRelease.Eager" /> — immediately when the producer's parked flag is up
+	///   (warm-line read, checked per item), so a blocked producer waits on one handler, not the batch.
+	///   The flag goes up after the producer's quiet spin phase (about 37 us, see SIGNALING INVARIANT):
+	///   until then a waiting producer is released at the normal step, which is what keeps fast handlers
+	///   out of the one-slot-at-a-time lock-step. With <see cref="ProducerRelease.Batched" /> the parked
+	///   producer is still woken by the next flush (PublishHead reads the flag), at most
+	///   <c>_releaseStep</c> items later or at the run end.
 	/// </summary>
 	[MethodImpl(MethodImplOptions.AggressiveInlining)]
 	internal bool ShouldFlush(int pending) =>
@@ -592,29 +618,40 @@ internal sealed class SpRingCore<T> : IDisposable {
 	private ValueTask<bool> DrainedOnComplete() =>
 		_idx.Head != Volatile.Read(ref _idx.Tail) ? new ValueTask<bool>(true) : new ValueTask<bool>(false);
 
-	// Cold path: producer parks until space frees, or the worker stops/completes.
+	// Cold path: producer waits until space frees, or the worker stops/completes. Two-phase spin, then
+	// park: see SYNC WAITERS in SIGNALING INVARIANT. Mirror of WaitForItemSlow.
 	[MethodImpl(MethodImplOptions.NoInlining)]
 	private bool WaitForSpaceSlow() {
-		// Parked flag mirrors WaitForItemSlow: raised for the whole slow path, read by AdvanceHead
-		// instead of a per-item _idx.Tail read. Spurious Sets while still spinning are harmless.
-		Volatile.Write(ref _idx.ProducerParked, 1);
+		var flagged = false;
 		try {
 			var spins = 0;
 			int head;
 			while (_idx.Tail - (head = Volatile.Read(ref _idx.Head)) == _buffer.Length) {
 				if (_stop || _completed) return false;
-				if (spins++ < SpinThreshold) {
-					Thread.SpinWait(10);
+				if (spins < SpinThreshold) {
+					// Quiet phase over: raise the flag, so PublishHead Sets (and an Eager worker releases
+					// per item) from here on. Every poll after this store is a guard poll.
+					if (spins++ >= SpinThreshold - GuardSpins && !flagged) {
+						flagged = true;
+						Volatile.Write(ref _idx.ProducerParked, 1);
+					}
+
+					// The first poll is short: the worker stores Head once per release step, not per item,
+					// so polling it early costs the worker nothing, and a producer that just missed a
+					// release refills a small ring without sitting out a full SpinWait(10). The consumer's
+					// polls stay coarse on purpose (WaitForItemSlow).
+					Thread.SpinWait(spins == 1 ? 1 : 10);
 					continue;
 				}
 
-				// About to kernel-park: full fence + final recheck (Dekker pairing with AdvanceHead's
-				// Head-write→flag-read), then park. See WaitForItemSlow.
+				// About to kernel-park, GuardSpins polls after the flag went up: full fence + final
+				// recheck, then park. The flag stays up over the park and over the guard polls that follow
+				// a wake that freed nothing.
 				Interlocked.MemoryBarrier();
 				if (_idx.Tail - Volatile.Read(ref _idx.Head) != _buffer.Length) continue;
 				_spaceEvt.Wait();
 				_spaceEvt.Reset();
-				spins = 0;
+				spins = SpinThreshold - GuardSpins;
 			}
 
 			// Space freed — but re-check lifecycle even when a slot is now available: a producer woken by
@@ -625,17 +662,19 @@ internal sealed class SpRingCore<T> : IDisposable {
 			return true;
 		}
 		finally {
-			Volatile.Write(ref _idx.ProducerParked, 0);
+			if (flagged) Volatile.Write(ref _idx.ProducerParked, 0);
 		}
 	}
 
-	// Cold path: consumer parks until an item arrives, or the worker stops/completes-drained.
+	// Cold path: consumer waits until an item arrives, or the worker stops/completes-drained.
 	[MethodImpl(MethodImplOptions.NoInlining)]
 	private bool WaitForItemSlow() {
-		// Raise the parked flag for the WHOLE slow path (spin phase included): CommitTail may then fire
-		// a spurious Set while we're still spinning — harmless (latching event) — but a commit can never
-		// find the flag down while we end up parked. Cleared on every exit.
-		Volatile.Write(ref _idx.ConsumerParked, 1);
+		// Two-phase spin, then park (SYNC WAITERS in SIGNALING INVARIANT). Quiet polls first, flag down:
+		// a consumer that merely outruns its producer finds the next item here, and the producer never
+		// pays a Set or a flag-line miss for it. Then flag up, GuardSpins guard polls, fence, recheck,
+		// park. CommitTail may fire a spurious Set while the flag is up (harmless, the event latches),
+		// but a commit can never find the flag down while we end up parked. Cleared on every exit.
+		var flagged = false;
 		try {
 			var spins = 0;
 			while (_idx.Head == Volatile.Read(ref _idx.Tail)) {
@@ -644,25 +683,38 @@ internal sealed class SpRingCore<T> : IDisposable {
 				// committed right before completion — not yet visible to the empty check above — is still
 				// drained.
 				if (_completed) return _idx.Head != Volatile.Read(ref _idx.Tail);
-				if (spins++ < SpinThreshold) {
+				if (spins < SpinThreshold) {
+					if (spins++ >= SpinThreshold - GuardSpins && !flagged) {
+						flagged = true;
+						Volatile.Write(ref _idx.ConsumerParked, 1);
+					}
+
+					// Every poll is a full SpinWait(10) (about 370 ns), the first one included. Each poll
+					// takes the Tail line from the producer, whose next commit then pays a cross-core
+					// miss: with a producer that commits per item, short polls drain runs of one or two
+					// and the pair falls into lock-step (measured: one SpinWait(1) first poll gives back
+					// the whole Dispatch gain of the quiet phase). Coarse polls let a run build up.
 					Thread.SpinWait(10);
 					continue;
 				}
 
-				// About to kernel-park. One full fence per park (cold): guarantees the flag write above is
-				// globally visible before this final emptiness recheck — the Dekker pairing with
-				// CommitTail's Tail-write→flag-read. If an item slipped in, drain it instead of parking.
+				// About to kernel-park, GuardSpins polls after the flag went up. One full fence per park
+				// (cold), then the final emptiness recheck: a commit that missed the flag stored Tail
+				// before the guard phase was over, so this read sees it. If an item slipped in, drain it
+				// instead of parking.
 				Interlocked.MemoryBarrier();
 				if (_idx.Head != Volatile.Read(ref _idx.Tail)) return true;
 				_itemEvt.Wait();
 				_itemEvt.Reset();
-				spins = 0;
+				// Still empty after the wake (a latched Set from an earlier guard phase, or shutdown): the
+				// flag is still up, so only the guard polls are redone before the next park.
+				spins = SpinThreshold - GuardSpins;
 			}
 
 			return true;
 		}
 		finally {
-			Volatile.Write(ref _idx.ConsumerParked, 0);
+			if (flagged) Volatile.Write(ref _idx.ConsumerParked, 0);
 		}
 	}
 }
@@ -672,15 +724,15 @@ internal sealed class SpRingCore<T> : IDisposable {
 ///   types can't have explicit layout. Each field sits on its own 128-byte stride (one full cache
 ///   line on Apple Silicon, two on x64) so no two of them — nor any neighboring class field — share
 ///   a line: <see cref="Head" /> is written per item by the consumer, <see cref="Tail" /> per item
-///   by the producer, and the parked flags are written only on slow-path entry/exit but read per
+///   by the producer, and the parked flags are written only around a park (guard phase entry, slow-path exit) but read per
 ///   item by the opposite side (see SIGNALING INVARIANT).
 /// </summary>
 [StructLayout(LayoutKind.Explicit, Size = 640)]
 internal struct PaddedIndices {
 	[FieldOffset(128)] public int Head;
 	[FieldOffset(256)] public int Tail;
-	[FieldOffset(384)] public int ConsumerParked; // 1 while the consumer is in WaitForItemSlow / armed via WaitForItemAsync
-	[FieldOffset(512)] public int ProducerParked; // 1 while the producer is in WaitForSpaceSlow
+	[FieldOffset(384)] public int ConsumerParked; // 1 from WaitForItemSlow's guard phase to its exit / while armed via WaitForItemAsync
+	[FieldOffset(512)] public int ProducerParked; // 1 from WaitForSpaceSlow's guard phase to its exit
 }
 
 /// <summary>

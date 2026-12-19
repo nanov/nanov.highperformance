@@ -2,7 +2,7 @@
 
 The **SPSC worker family** — bounded-mailbox actors / pipeline stages backed by a power-of-two ring
 buffer, with **zero per-message allocation**, blocking backpressure, drain-on-complete, and
-cancellation. Six workers in one assembly:
+cancellation. Seven workers in one assembly:
 
 | Worker | Shape | One-liner |
 | --- | --- | --- |
@@ -12,8 +12,9 @@ cancellation. Six workers in one assembly:
 | `AsyncValueSpWorker` | FIFO, async, zero-copy | zero-copy struct mailbox, async handler |
 | `ConflationSpWorker` | keyed, **last-wins** | latest value per key (skip stale) |
 | `CoalescingSpWorker` | keyed, **exactly-once** | fold/sum per key (no loss, no double) |
+| `MpWorker` | FIFO, sync, copy, **multi-producer** | `SpWorker` for any number of producer threads |
 
-Targets **net9.0** and **net10.0**. AOT-compatible, `unsafe`-enabled, zero-allocation on hot paths.
+Targets **net10.0** and **net11.0**. AOT-compatible, `unsafe`-enabled, zero-allocation on hot paths.
 
 ---
 
@@ -120,7 +121,7 @@ Constructor options that tune the worker side for throughput:
 
 | Option | Default | Effect |
 | --- | --- | --- |
-| `release` | `ProducerRelease.Eager` | `Eager` frees slots after every item while the producer waits on a full ring, so its wait is one handler long. `Batched` frees them only at the normal pace, so a saturated producer and worker exchange slots in chunks instead of one at a time. |
+| `release` | `ProducerRelease.Eager` | `Eager` frees slots after every item once the producer has waited on a full ring for its first spin phase (about 40 µs), so its wait is that plus one handler at most; a shorter wait ends at the worker's normal release step. `Batched` frees them only at the normal pace, so a saturated producer and worker exchange slots in chunks instead of one at a time. |
 | `releaseEvery` | `min(32, capacity/4)` | How many items the worker handles between publishing freed slots (it always publishes at the end of a run). Larger steps mean fewer cross-core writes. |
 
 For a saturated pipeline, `Batched` with a large `releaseEvery` (about half the capacity) measured up to
@@ -336,6 +337,34 @@ Both share the same map + dirty-ring infrastructure; conflation is the slimmer l
 specialization. Lifecycle, errors, and telemetry are identical across the whole family.
 
 ---
+
+## MpWorker — multi-producer, single-consumer
+
+`MpWorker<T, THandler>` takes the same `IWorkerHandler<T>` as `SpWorker`, but any number of threads may
+call `Dispatch` and `DispatchBatch` at once. Each call claims its slots with one CAS (one slot, or the
+whole batch), copies the items in and publishes them with one store; the worker thread hands them to
+the handler in claim order.
+
+- **Order:** each producer's items stay in order, and a batch (up to `Capacity` items) is contiguous.
+  Items from different producers interleave.
+- **Back-pressure:** a producer blocks until its whole claim fits. A batch longer than the ring goes
+  in ring-sized runs.
+- **Completion:** `TryComplete` may race dispatches from any thread: each racing dispatch is either
+  handled or returns false. Exactly one `TryComplete` call returns true.
+- **Batch, don't drip:** `DispatchBatch` is the multi-producer counterpart of `DispatchDeferred` +
+  `Flush`; one claim per batch keeps the producers off each other's cache lines.
+
+```csharp
+using var worker = new MpWorker<Order, OrderHandler>(new OrderHandler(), capacity: 1024);
+worker.Start();
+
+// From any thread:
+worker.Dispatch(order);
+worker.DispatchBatch(batch.AsSpan(0, n));
+```
+
+`releaseEvery` (default `max(1, min(32, capacity / 4))`) is the worker's slot-release step. Larger steps
+help batch producers on a full ring; the default favours single `Dispatch`.
 
 ## License
 

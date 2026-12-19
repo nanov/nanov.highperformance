@@ -53,4 +53,20 @@ internal static class WorkerTestUtil {
 			Thread.Sleep(10);
 		}
 	}
+
+	/// <summary>
+	///   <see cref="AwaitProgress" /> without the 10 ms sleep between checks, for tests that time the gap
+	///   to their next step: yields until <paramref name="progress" /> reaches <paramref name="target" />.
+	/// </summary>
+	public static void AwaitProgressSpinning(Func<int> progress, int target, TimeSpan? timeout = null) {
+		var limit = timeout ?? TimeSpan.FromSeconds(5);
+		var sw = Stopwatch.StartNew();
+		var spin = new SpinWait();
+		while (progress() < target) {
+			if (sw.Elapsed > limit)
+				throw new TimeoutException(
+					$"progress stuck at {progress()}/{target} after {limit.TotalSeconds:0.#}s — likely a lost wakeup");
+			spin.SpinOnce(sleep1Threshold: -1);
+		}
+	}
 }

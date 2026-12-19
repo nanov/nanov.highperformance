@@ -14,6 +14,29 @@ public class SpWorkerContractTests : DispatchWorkerContractTests {
 [TestFixture]
 public class SpWorkerTests {
 	[Test]
+	public void Concurrent_TryComplete_Has_One_Winner() {
+		for (var round = 0; round < 200; round++) {
+			using var w = new Rec(4);
+			w.Start();
+			var wins = 0;
+			using var go = new ManualResetEventSlim();
+			var threads = new Thread[4];
+			for (var i = 0; i < threads.Length; i++) {
+				threads[i] = new Thread(() => {
+					go.Wait();
+					if (w.TryComplete()) Interlocked.Increment(ref wins);
+				}) { IsBackground = true };
+				threads[i].Start();
+			}
+
+			go.Set();
+			foreach (var t in threads) Assert.That(t.Join(5_000), Is.True);
+			Assert.That(wins, Is.EqualTo(1), $"round {round}");
+			Assert.That(w.Completion.Wait(5_000), Is.True);
+		}
+	}
+
+	[Test]
 	public void Capacity_Rounds_Up_To_Power_Of_2() {
 		using var w = new Rec(5);
 		w.Start();

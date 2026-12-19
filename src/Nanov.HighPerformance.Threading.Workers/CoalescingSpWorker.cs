@@ -124,7 +124,8 @@ public sealed class CoalescingSpWorker<TKey, TValue, THandler> : IDisposable, IW
 	}
 
 	/// <summary>
-	///   Signal that no more items will be dispatched. The worker drains the remaining dirty keys and then
+	///   Signal that no more items will be dispatched. Call it on the producer side, after the last
+	///   dispatch: a dispatch racing it from another thread may be accepted and then not handled. The worker drains the remaining dirty keys and then
 	///   exits. A non-null exception faults <see cref="Completion" />. Returns false if already completing.
 	/// </summary>
 	public bool TryComplete(Exception? exception = null) => _ring.TryComplete(exception);

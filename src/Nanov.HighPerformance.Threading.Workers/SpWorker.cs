@@ -56,7 +56,8 @@ public sealed class SpWorker<T, THandler> : IDisposable, IWorkerQueue
 	public void Start(CancellationToken ct = default) => _core.Start(ct);
 
 	/// <summary>
-	///   Signal that no more items will be dispatched. The worker drains remaining items and then
+	///   Signal that no more items will be dispatched. Call it on the producer side, after the last
+	///   dispatch: a dispatch racing it from another thread may be accepted and then not handled. The worker drains remaining items and then
 	///   exits. Optionally pass an exception — if non-null, <see cref="Completion" /> resolves faulted
 	///   with it. Returns true on first call, false if already completed.
 	/// </summary>
@@ -94,11 +95,12 @@ public sealed class SpWorker<T, THandler> : IDisposable, IWorkerQueue
 		try {
 			// Claim the whole available run, drain it item-by-item, batching the Head publishes: each
 			// slot is still copied out + cleared per item (TryTake), but Head is published only every
-			// _flushThreshold items, at the run boundary, or immediately when the producer is parked
-			// (ShouldFlush, warm-line read) — cutting the per-item volatile Head write and the
-			// producer-side fullness-refresh misses while keeping a parked producer's wait bounded by
-			// the one handler currently running. The run-boundary flush runs before every re-claim (and
-			// thus before every park): an empty ring implies everything is published — no deadlock.
+			// _flushThreshold items, at the run boundary, or immediately when the producer's parked flag
+			// is up (ShouldFlush, warm-line read; the flag goes up after the producer's quiet spin
+			// phase) — cutting the per-item volatile Head write and the producer-side fullness-refresh
+			// misses while keeping a flagged producer's wait bounded by the one handler currently
+			// running. The run-boundary flush runs before every re-claim (and thus before every park):
+			// an empty ring implies everything is published — no deadlock.
 			while (_core.TryClaimRun(out var head, out var available)) {
 				var pending = 0;
 				while (head != available && _core.TryTake(head, out var item)) {

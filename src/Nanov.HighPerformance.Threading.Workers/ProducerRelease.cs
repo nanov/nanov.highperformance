@@ -3,9 +3,11 @@ namespace Nanov.HighPerformance.Threading.Workers;
 /// <summary>How a worker frees ring slots for a producer that is waiting on a full ring.</summary>
 public enum ProducerRelease {
 	/// <summary>
-	///   Publish freed slots after every item while the producer waits: its wait is bounded by one
-	///   handler. Under sustained full load this runs producer and worker in lock-step, one slot at a
-	///   time, with a cross-core handshake per item paid on the worker.
+	///   Publish freed slots after every item once the producer has waited through its first spin phase
+	///   (about 40 microseconds): its wait is bounded by that plus one handler. A producer that has
+	///   waited less is released at the worker's normal pace, so handlers faster than that do not run
+	///   in lock-step with it; slower ones do, one slot at a time, with a cross-core handshake per item
+	///   paid on the worker.
 	/// </summary>
 	Eager,
 

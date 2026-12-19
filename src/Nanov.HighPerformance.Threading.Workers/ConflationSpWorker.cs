@@ -96,7 +96,8 @@ public sealed class ConflationSpWorker<TKey, TValue, THandler> : IDisposable, IW
 	}
 
 	/// <summary>
-	///   Signal that no more items will be dispatched. The worker drains remaining items and then exits.
+	///   Signal that no more items will be dispatched. Call it on the producer side, after the last
+	///   dispatch: a dispatch racing it from another thread may be accepted and then not handled. The worker drains remaining items and then exits.
 	///   Optionally pass an exception — if non-null, <see cref="Completion" /> resolves faulted with it.
 	///   Returns true on first call, false if already completed.
 	/// </summary>

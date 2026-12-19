@@ -47,7 +47,8 @@ public sealed class AsyncSpWorker<T, THandler> : IDisposable, IWorkerQueue
 	}
 
 	/// <summary>
-	///   Signal that no more items will be dispatched. The worker drains remaining items and then
+	///   Signal that no more items will be dispatched. Call it on the producer side, after the last
+	///   dispatch: a dispatch racing it from another thread may be accepted and then not handled. The worker drains remaining items and then
 	///   exits. Optionally pass an exception to fault <see cref="Completion" />. Returns false if
 	///   already completing.
 	/// </summary>

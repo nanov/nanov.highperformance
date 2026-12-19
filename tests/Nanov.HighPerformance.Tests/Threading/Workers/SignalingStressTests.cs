@@ -1,5 +1,6 @@
 namespace Nanov.HighPerformance.Tests.Threading.Workers;
 
+using System.Diagnostics;
 using Nanov.HighPerformance.Threading.Workers;
 using NUnit.Framework;
 
@@ -98,6 +99,82 @@ public class SignalingStressTests {
 		w.Start();
 
 		const int n = 200_000;
+		var dispatched = 0;
+		var producer = Task.Run(() => {
+			for (var i = 0; i < n; i++) {
+				w.Dispatch(i);
+				Volatile.Write(ref dispatched, i + 1);
+			}
+		});
+		WorkerTestUtil.AwaitCompletionOrStall(producer, () => Volatile.Read(ref dispatched), n);
+		w.TryComplete();
+		WorkerTestUtil.AwaitCompletionOrStall(w.Completion, () => Volatile.Read(ref state.Processed), n);
+
+		Assert.That(Volatile.Read(ref state.Processed), Is.EqualTo(n));
+		Assert.That(state.OutOfOrder, Is.Zero);
+	}
+
+	private readonly struct BusyHandler : IWorkerHandler<int> {
+		public void OnBatchEnd() { }
+		private readonly CountState _state;
+
+		public BusyHandler(CountState state) => _state = state;
+
+		// Holds the worker for GapTicks(item), so a producer on a full ring waits that long.
+		public void Handle(int item) {
+			if (item != _state.Expected++) _state.OutOfOrder++;
+			SpinFor(GapTicks(item));
+			Volatile.Write(ref _state.Processed, _state.Expected);
+		}
+
+		public void OnError(Exception error) { }
+		public void OnCompleted(Exception? error) { }
+	}
+
+	// 0..199 us in 1 us steps. A sync waiter spins quietly for about 37 us, guards (flag up) for about
+	// 37 us more, then parks (SYNC WAITERS in SpRingCore), so the sweep lands the other side's commit in
+	// each phase and on both phase edges, many times.
+	private static long GapTicks(int i) => i % 200 * (Stopwatch.Frequency / 1_000_000);
+
+	private static void SpinFor(long ticks) {
+		var until = Stopwatch.GetTimestamp() + ticks;
+		while (Stopwatch.GetTimestamp() < until) Thread.SpinWait(1);
+	}
+
+	// One Dispatch per idle gap, and the next one only after the worker handled it: a lost item wake
+	// cannot be rescued by a later commit, it shows as a stuck Processed count.
+	[TestCase(ProducerRelease.Eager)]
+	[TestCase(ProducerRelease.Batched)]
+	public void Sync_Idle_Gap_Sweep_No_Lost_Wakeup(ProducerRelease release) {
+		var state = new CountState();
+		using var w = new SpWorker<int, CountingHandler>(new CountingHandler(state), 4, release: release);
+		w.Start();
+
+		const int n = 4000;
+		for (var i = 0; i < n; i++) {
+			SpinFor(GapTicks(i));
+			Assert.That(w.Dispatch(i), Is.True);
+			WorkerTestUtil.AwaitProgressSpinning(() => Volatile.Read(ref state.Processed), i + 1);
+		}
+
+		w.TryComplete();
+		WorkerTestUtil.AwaitCompletionOrStall(w.Completion, () => Volatile.Read(ref state.Processed), n);
+		Assert.That(state.OutOfOrder, Is.Zero);
+	}
+
+	// The producer-side twin: a full ring of 1 or 2 and a handler that holds each item for the swept
+	// gap, so every Dispatch waits for space through a different phase of WaitForSpaceSlow. A lost space
+	// wake leaves the producer parked with the ring drained: Dispatched plateaus.
+	[TestCase(1, ProducerRelease.Eager)]
+	[TestCase(2, ProducerRelease.Eager)]
+	[TestCase(1, ProducerRelease.Batched)]
+	[TestCase(2, ProducerRelease.Batched)]
+	public void Sync_Full_Ring_Gap_Sweep_No_Lost_Wakeup(int capacity, ProducerRelease release) {
+		var state = new CountState();
+		using var w = new SpWorker<int, BusyHandler>(new BusyHandler(state), capacity, release: release);
+		w.Start();
+
+		const int n = 4000;
 		var dispatched = 0;
 		var producer = Task.Run(() => {
 			for (var i = 0; i < n; i++) {
