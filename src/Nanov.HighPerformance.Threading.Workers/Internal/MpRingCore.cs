@@ -16,7 +16,7 @@ using System.Threading;
 ///     the mark of the claim's first slot (<c>_published[seq &amp; mask]</c>). Claims are ordered by the CAS;
 ///     publishes are not. A claim is made only after the space check passes, so a producer never blocks
 ///     between claim and publish: a claim is published within a slot copy (unless the producer's thread
-///     is preempted there; the consumer then spins, then yields).
+///     is preempted there; the consumer then spins, yields, and finally polls with a 1 ms sleep).
 ///   </para>
 ///   <para>
 ///     The CONSUMER follows the marks. Standing at <c>head</c>, always the start of a claim (it takes
@@ -79,6 +79,7 @@ using System.Threading;
 internal sealed class MpRingCore<T> : IDisposable {
 	private const int SpinThreshold = 200;
 	private const int ClaimBackoff = 32; // SpinWait iterations after a lost claim CAS
+	private const int YieldsBeforeSleep = 64; // claimed-but-unpublished: yields before polling with Sleep(1)
 
 	private readonly T[] _buffer;
 	// Per claim, in the mark of the claim's first slot: the claim's end sequence (see the class doc).
@@ -328,6 +329,7 @@ internal sealed class MpRingCore<T> : IDisposable {
 	[MethodImpl(MethodImplOptions.NoInlining)]
 	internal bool WaitForClaim(long head, out long end) {
 		var spins = 0;
+		var yields = 0;
 		while (true) {
 			if (_stop) {
 				end = 0;
@@ -349,8 +351,14 @@ internal sealed class MpRingCore<T> : IDisposable {
 
 			if (Volatile.Read(ref _idx.Tail) != head) {
 				// Claimed, mark not stored yet: the producer is a slot copy away, unless its thread was
-				// preempted between claim and publish. Yield the core to it; never park or sleep here.
-				Thread.Yield();
+				// preempted between claim and publish. Yield the core to it. If it stays preempted (an
+				// oversubscribed machine), poll with a 1 ms sleep instead of burning this core for its whole
+				// time slice. Never park: a publish doesn't fence before reading the flag, so nothing would
+				// wake us; polling can't miss it.
+				if (yields++ < YieldsBeforeSleep)
+					Thread.Yield();
+				else
+					Thread.Sleep(1);
 				continue;
 			}
 
