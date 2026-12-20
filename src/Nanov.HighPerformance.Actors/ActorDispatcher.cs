@@ -41,6 +41,7 @@ public sealed class ActorDispatcher<TKey, TMsg, TState, TActor> : IDisposable
 	where TActor : struct, IActor<TKey, TMsg, TState> {
 	private readonly BalancedActorHost<TKey, TMsg, TState, TActor> _host;
 	private readonly MpWorker<ActorMessage<TKey, TMsg>, DispatchHandler> _inbox;
+	private CancellationTokenSource? _stop;
 
 	/// <param name="host">The host to feed; the dispatcher takes ownership.</param>
 	/// <param name="capacity">
@@ -60,8 +61,11 @@ public sealed class ActorDispatcher<TKey, TMsg, TState, TActor> : IDisposable
 	public Task Completion => _host.Completion;
 
 	public void Start(CancellationToken ct = default) {
-		_host.Start(ct);
-		_inbox.Start(ct);
+		// One token for both: Dispose cancels it to stop the inbox and the host together, so a dispatcher
+		// thread parked on a full worker mailbox wakes before the inbox waits for it to exit.
+		_stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+		_host.Start(_stop.Token);
+		_inbox.Start(_stop.Token);
 	}
 
 	/// <summary>Send <paramref name="msg" /> to actor <paramref name="key" />. Any thread. Blocks while the dispatcher is full.</summary>
@@ -91,8 +95,11 @@ public sealed class ActorDispatcher<TKey, TMsg, TState, TActor> : IDisposable
 
 	/// <summary>Hard stop: queued messages and in-memory state are dropped without <c>Unload</c>.</summary>
 	public void Dispose() {
+		var stop = Interlocked.Exchange(ref _stop, null);
+		stop?.Cancel();
 		_inbox.Dispose();
 		_host.Dispose();
+		stop?.Dispose();
 	}
 
 	// Runs on the dispatcher thread, the host's only sender.

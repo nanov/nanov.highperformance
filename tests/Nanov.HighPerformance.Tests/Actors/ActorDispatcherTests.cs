@@ -15,6 +15,7 @@ public class ActorDispatcherTests {
 		public int Overlaps;
 		public int OrderViolations;
 		public long Handled;
+		public int SleepMs;
 	}
 
 	private readonly record struct Msg(int Producer, long Seq);
@@ -33,6 +34,7 @@ public class ActorDispatcherTests {
 		public void Unload(int key, ref Count state) => _rec.Unloaded[key] = state.Total;
 
 		public void Receive(int key, ref Count state, in Msg msg) {
+			if (_rec.SleepMs > 0) Thread.Sleep(_rec.SleepMs);
 			// Single writer: two workers inside one actor at once is an overlap.
 			if (_rec.Active.AddOrUpdate(key, 1, static (_, n) => n + 1) != 1) Interlocked.Increment(ref _rec.Overlaps);
 			var last = _rec.LastSeq.GetValueOrDefault((key, msg.Producer), -1);
@@ -132,6 +134,26 @@ public class ActorDispatcherTests {
 		Assert.That(d.Completion.ContinueWith(static _ => { }).Wait(5_000), Is.True);
 		Thread.Sleep(50); // an Unload running late on a worker thread would show up here
 		Assert.That(rec.Unloaded, Is.Empty);
+	}
+
+	[Test]
+	public void Dispose_With_The_Dispatcher_Parked_On_A_Full_Mailbox_Is_Prompt() {
+		var rec = new Recorder { SleepMs = 200 };
+		var d = NewDispatcher(rec);
+		d.Start();
+		// One key, one worker: its 16-slot mailbox fills and the dispatcher thread parks on it. At 200 ms a
+		// message, the worker frees space (every 8) only after the inbox's 1 s join would have timed out.
+		var producer = new Thread(() => {
+			for (var i = 0; i < 1_000 && d.Tell(0, new Msg(0, i)); i++) { }
+		}) { IsBackground = true };
+		producer.Start();
+		WorkerTestUtil.AwaitProgress(() => (int)Interlocked.Read(ref rec.Handled), 1);
+		var sw = System.Diagnostics.Stopwatch.StartNew();
+		d.Dispose();
+		sw.Stop();
+		Assert.That(producer.Join(5_000), Is.True, "a producer blocked on the inbox is released");
+		// Before the fix the inbox waited out its 1 s join for a dispatcher thread nothing had woken.
+		Assert.That(sw.ElapsedMilliseconds, Is.LessThan(800));
 	}
 
 	private static void RunProducers(int producers, Action<int> body) {

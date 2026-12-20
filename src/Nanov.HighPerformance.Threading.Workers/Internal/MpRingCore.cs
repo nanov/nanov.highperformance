@@ -168,7 +168,8 @@ internal sealed class MpRingCore<T> : IDisposable {
 		SignalStop();
 		// Free the event only once the consumer is gone: one still running (preempted past its _stop check)
 		// would otherwise hit ObjectDisposedException in Wait/Reset, unhandled on its own thread.
-		if (_thread.Join(1000)) _itemEvt.Dispose();
+		// Never started: no consumer to wait for (Join would throw ThreadStateException).
+		if ((_thread.ThreadState & ThreadState.Unstarted) != 0 || _thread.Join(1000)) _itemEvt.Dispose();
 	}
 
 	// --- producers (any thread, concurrently) ---------------------------------------------------------

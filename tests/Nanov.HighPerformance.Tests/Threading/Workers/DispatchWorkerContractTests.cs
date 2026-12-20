@@ -86,17 +86,27 @@ public abstract class DispatchWorkerContractTests {
 
 	[Test]
 	public async Task Dispatch_Blocks_When_Full_Until_Space() {
-		using var w = Create(2, hook: _ => Thread.Sleep(100));
+		// The handler holds item 1 behind a gate, not a sleep: while the gate is closed no slot can free,
+		// so a slow Wait on a loaded machine cannot see the 4th dispatch complete.
+		using var entered = new ManualResetEventSlim(false);
+		using var gate = new ManualResetEventSlim(false);
+		using var w = Create(2, hook: i => {
+			if (i != 1) return;
+			entered.Set();
+			gate.Wait();
+		});
 		w.Start();
 
 		// Fill enough to actually block: buffer cap=2 + one being processed = 3 in flight
-		w.Dispatch(1);
-		w.Dispatch(2);
-		w.Dispatch(3);
+		Assert.That(w.Dispatch(1), Is.True);
+		Assert.That(entered.Wait(2000), Is.True, "worker must take item 1 before the ring is filled");
+		Assert.That(w.Dispatch(2), Is.True);
+		Assert.That(w.Dispatch(3), Is.True);
 
 		// This 4th dispatch must wait for the handler to free space.
 		var dispatchTask = Task.Run(() => w.Dispatch(4));
-		Assert.That(dispatchTask.Wait(20), Is.False, "dispatch should block until space");
+		Assert.That(dispatchTask.Wait(50), Is.False, "dispatch should block until space");
+		gate.Set();
 		Assert.That(await dispatchTask, Is.True);
 
 		w.TryComplete();
@@ -225,6 +235,12 @@ public abstract class DispatchWorkerContractTests {
 		var w = Create(8);
 		w.Start();
 		w.Dispose();
+		Assert.DoesNotThrow(() => w.Dispose());
+	}
+
+	[Test]
+	public void Dispose_Without_Start_Does_Not_Throw() {
+		var w = Create(8);
 		Assert.DoesNotThrow(() => w.Dispose());
 	}
 }
