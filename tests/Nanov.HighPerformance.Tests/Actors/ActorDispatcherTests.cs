@@ -175,6 +175,25 @@ public class ActorDispatcherTests {
 		Assert.Throws<InvalidOperationException>(() => d.Start());
 	}
 
+	[Test]
+	public void Start_After_Dispose_Throws_ObjectDisposed() {
+		var d = NewDispatcher(new());
+		d.Start();
+		d.Dispose();
+		Assert.Throws<ObjectDisposedException>(() => d.Start());
+		Assert.DoesNotThrow(d.Dispose);
+	}
+
+	[Test]
+	public void Dispose_Cancels_Completion_Without_The_Callers_Token() {
+		using var cts = new CancellationTokenSource();
+		var d = NewDispatcher(new());
+		d.Start(cts.Token);
+		d.Dispose();
+		var error = Assert.CatchAsync<OperationCanceledException>(async () => await d.Completion);
+		Assert.That(error!.CancellationToken, Is.Not.EqualTo(cts.Token));
+	}
+
 	private static void RunProducers(int producers, Action<int> body) {
 		var errors = new ConcurrentQueue<Exception>();
 		using var go = new ManualResetEventSlim();

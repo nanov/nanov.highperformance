@@ -42,7 +42,9 @@ public sealed class ActorDispatcher<TKey, TMsg, TState, TActor> : IDisposable
 	private readonly BalancedActorHost<TKey, TMsg, TState, TActor> _host;
 	private readonly MpWorker<ActorMessage<TKey, TMsg>, DispatchHandler> _inbox;
 	private readonly TaskCompletionSource _completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
-	private CancellationTokenSource? _stop;
+	private CancellationTokenSource? _stop; // null: not started; s_disposed: disposed
+	// Never cancelled or disposed: marks a disposed dispatcher, so a Start after Dispose fails its CAS.
+	private static readonly CancellationTokenSource s_disposed = new();
 
 	/// <param name="host">The host to feed; the dispatcher takes ownership.</param>
 	/// <param name="capacity">
@@ -65,23 +67,27 @@ public sealed class ActorDispatcher<TKey, TMsg, TState, TActor> : IDisposable
 		// One token for both: Dispose cancels it to stop the inbox and the host together, so a dispatcher
 		// thread parked on a full worker mailbox wakes before the inbox waits for it to exit.
 		var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
-		if (Interlocked.CompareExchange(ref _stop, stop, null) is not null) {
+		var token = stop.Token; // read before publishing: a racing Dispose may dispose stop
+		var prior = Interlocked.CompareExchange(ref _stop, stop, null);
+		if (prior is not null) {
 			stop.Dispose();
+			ObjectDisposedException.ThrowIf(prior == s_disposed, this);
 			throw new InvalidOperationException("The dispatcher is already started.");
 		}
 
-		// The host's workers see the linked token; Completion reports a cancellation with the caller's own.
+		// The host's workers see the linked token; Completion reports the caller's own token when it was the
+		// caller who cancelled, and no token for a Dispose.
 		_host.Completion.ContinueWith(static (host, state) => {
 			var (completion, token) = ((TaskCompletionSource, CancellationToken))state!;
 			if (host.IsCanceled)
-				completion.TrySetCanceled(token);
+				completion.TrySetCanceled(token.IsCancellationRequested ? token : default);
 			else if (host.Exception is { } error)
 				completion.TrySetException(error.InnerExceptions);
 			else
 				completion.TrySetResult();
 		}, (_completion, ct), CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
-		_host.Start(stop.Token);
-		_inbox.Start(stop.Token);
+		_host.Start(token);
+		_inbox.Start(token);
 	}
 
 	/// <summary>Send <paramref name="msg" /> to actor <paramref name="key" />. Any thread. Blocks while the dispatcher is full.</summary>
@@ -111,7 +117,8 @@ public sealed class ActorDispatcher<TKey, TMsg, TState, TActor> : IDisposable
 
 	/// <summary>Hard stop: queued messages and in-memory state are dropped without <c>Unload</c>.</summary>
 	public void Dispose() {
-		var stop = Interlocked.Exchange(ref _stop, null);
+		var stop = Interlocked.Exchange(ref _stop, s_disposed);
+		if (stop == s_disposed) return;
 		stop?.Cancel();
 		_inbox.Dispose();
 		_host.Dispose();
