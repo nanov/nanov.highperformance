@@ -41,6 +41,7 @@ public sealed class ActorDispatcher<TKey, TMsg, TState, TActor> : IDisposable
 	where TActor : struct, IActor<TKey, TMsg, TState> {
 	private readonly BalancedActorHost<TKey, TMsg, TState, TActor> _host;
 	private readonly MpWorker<ActorMessage<TKey, TMsg>, DispatchHandler> _inbox;
+	private readonly TaskCompletionSource _completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
 	private CancellationTokenSource? _stop;
 
 	/// <param name="host">The host to feed; the dispatcher takes ownership.</param>
@@ -58,14 +59,29 @@ public sealed class ActorDispatcher<TKey, TMsg, TState, TActor> : IDisposable
 	public BalancedActorHost<TKey, TMsg, TState, TActor> Host => _host;
 
 	/// <summary>Completes once the dispatcher has drained, then the host has drained and unloaded.</summary>
-	public Task Completion => _host.Completion;
+	public Task Completion => _completion.Task;
 
 	public void Start(CancellationToken ct = default) {
 		// One token for both: Dispose cancels it to stop the inbox and the host together, so a dispatcher
 		// thread parked on a full worker mailbox wakes before the inbox waits for it to exit.
-		_stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
-		_host.Start(_stop.Token);
-		_inbox.Start(_stop.Token);
+		var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+		if (Interlocked.CompareExchange(ref _stop, stop, null) is not null) {
+			stop.Dispose();
+			throw new InvalidOperationException("The dispatcher is already started.");
+		}
+
+		// The host's workers see the linked token; Completion reports a cancellation with the caller's own.
+		_host.Completion.ContinueWith(static (host, state) => {
+			var (completion, token) = ((TaskCompletionSource, CancellationToken))state!;
+			if (host.IsCanceled)
+				completion.TrySetCanceled(token);
+			else if (host.Exception is { } error)
+				completion.TrySetException(error.InnerExceptions);
+			else
+				completion.TrySetResult();
+		}, (_completion, ct), CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+		_host.Start(stop.Token);
+		_inbox.Start(stop.Token);
 	}
 
 	/// <summary>Send <paramref name="msg" /> to actor <paramref name="key" />. Any thread. Blocks while the dispatcher is full.</summary>

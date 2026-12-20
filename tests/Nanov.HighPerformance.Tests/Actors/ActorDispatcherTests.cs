@@ -141,7 +141,7 @@ public class ActorDispatcherTests {
 		var rec = new Recorder { SleepMs = 200 };
 		var d = NewDispatcher(rec);
 		d.Start();
-		// One key, one worker: its 16-slot mailbox fills and the dispatcher thread parks on it. At 200 ms a
+		// One key stays on one worker: that worker's 16-slot mailbox fills and the dispatcher thread parks on it. At 200 ms a
 		// message, the worker frees space (every 8) only after the inbox's 1 s join would have timed out.
 		var producer = new Thread(() => {
 			for (var i = 0; i < 1_000 && d.Tell(0, new Msg(0, i)); i++) { }
@@ -154,6 +154,25 @@ public class ActorDispatcherTests {
 		Assert.That(producer.Join(5_000), Is.True, "a producer blocked on the inbox is released");
 		// Before the fix the inbox waited out its 1 s join for a dispatcher thread nothing had woken.
 		Assert.That(sw.ElapsedMilliseconds, Is.LessThan(800));
+	}
+
+	[Test]
+	public void Cancelling_The_Callers_Token_Cancels_Completion_With_That_Token() {
+		var rec = new Recorder();
+		using var cts = new CancellationTokenSource();
+		using var d = NewDispatcher(rec);
+		d.Start(cts.Token);
+		d.Tell(1, new Msg(0, 0));
+		cts.Cancel();
+		var error = Assert.CatchAsync<OperationCanceledException>(async () => await d.Completion);
+		Assert.That(error!.CancellationToken, Is.EqualTo(cts.Token));
+	}
+
+	[Test]
+	public void A_Second_Start_Throws() {
+		using var d = NewDispatcher(new());
+		d.Start();
+		Assert.Throws<InvalidOperationException>(() => d.Start());
 	}
 
 	private static void RunProducers(int producers, Action<int> body) {

@@ -98,15 +98,20 @@ public abstract class DispatchWorkerContractTests {
 		w.Start();
 
 		// Fill enough to actually block: buffer cap=2 + one being processed = 3 in flight
-		Assert.That(w.Dispatch(1), Is.True);
-		Assert.That(entered.Wait(2000), Is.True, "worker must take item 1 before the ring is filled");
-		Assert.That(w.Dispatch(2), Is.True);
-		Assert.That(w.Dispatch(3), Is.True);
+		Task<bool> dispatchTask;
+		try {
+			Assert.That(w.Dispatch(1), Is.True);
+			Assert.That(entered.Wait(2000), Is.True, "worker must take item 1 before the ring is filled");
+			Assert.That(w.Dispatch(2), Is.True);
+			Assert.That(w.Dispatch(3), Is.True);
 
-		// This 4th dispatch must wait for the handler to free space.
-		var dispatchTask = Task.Run(() => w.Dispatch(4));
-		Assert.That(dispatchTask.Wait(50), Is.False, "dispatch should block until space");
-		gate.Set();
+			// This 4th dispatch must wait for the handler to free space.
+			dispatchTask = Task.Run(() => w.Dispatch(4));
+			Assert.That(dispatchTask.Wait(50), Is.False, "dispatch should block until space");
+		} finally {
+			gate.Set(); // a failed assert must not leave the worker blocked while it is disposed
+		}
+
 		Assert.That(await dispatchTask, Is.True);
 
 		w.TryComplete();

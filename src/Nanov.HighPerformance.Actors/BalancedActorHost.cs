@@ -192,8 +192,8 @@ public sealed class BalancedActorHost<TKey, TMsg, TState, TActor> : IDisposable
 
 	[MethodImpl(MethodImplOptions.AggressiveInlining)]
 	private bool Send(TKey key, EnvelopeKind kind, TMsg msg, bool deferred) {
-		// Refuse before touching the routes or the store: after TryComplete the last worker's completion
-		// sweep reads them from its own thread.
+		// Refuse before touching the store: after TryComplete the last worker's completion sweep reads it
+		// from its own thread, and a new key's Add (or Grow) would race that read.
 		if (Volatile.Read(ref _completed) != 0) return false;
 		ref var route = ref _routes.GetOrAdd(key, out var exists);
 		if (!exists) route.Slot = _store.Add(key);
