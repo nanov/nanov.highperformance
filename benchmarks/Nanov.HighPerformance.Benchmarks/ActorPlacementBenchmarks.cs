@@ -152,6 +152,7 @@ public class ActorPlacementBenchmarks {
 			if ((i & (PollBatch - 1)) == PollBatch - 1) host.Flush();
 		}
 
-		return host.WaitUntilIdle(TimeSpan.FromMinutes(1));
+		// A stall must fail the run, not show up as a one-minute timing.
+		return host.WaitUntilIdle(TimeSpan.FromMinutes(1)) ? true : throw new TimeoutException("The balanced host did not go idle.");
 	}
 }

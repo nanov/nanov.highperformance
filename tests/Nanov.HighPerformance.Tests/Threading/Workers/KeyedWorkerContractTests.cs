@@ -61,12 +61,24 @@ public abstract class KeyedWorkerContractTests {
 
 	[Test]
 	public void Cancellation_Stops_And_Completion_Is_Cancelled() {
-		using var w = Create(16, hook: _ => Thread.Sleep(50));
+		// The handler holds the first key until after the cancel, so the keys queued behind it must be dropped.
+		using var entered = new ManualResetEventSlim(false);
+		using var gate = new ManualResetEventSlim(false);
+		using var w = Create(16, hook: k => {
+			if (k != 0) return;
+			entered.Set();
+			gate.Wait();
+		});
 		using var cts = new CancellationTokenSource();
 		w.Start(cts.Token);
-		for (var i = 0; i < 100; i++) w.Dispatch(i, 1);
-		Thread.Sleep(80);
-		cts.Cancel();
+		try {
+			for (var i = 0; i < 10; i++) w.Dispatch(i, 1);
+			Assert.That(entered.Wait(2000), Is.True);
+			cts.Cancel();
+		} finally {
+			gate.Set();
+		}
+
 		var agg = Assert.Throws<AggregateException>(() => w.Completion.Wait(2000));
 		Assert.That(agg!.InnerException, Is.InstanceOf<OperationCanceledException>());
 		Assert.That(w.CompletedWith[0], Is.InstanceOf<OperationCanceledException>());

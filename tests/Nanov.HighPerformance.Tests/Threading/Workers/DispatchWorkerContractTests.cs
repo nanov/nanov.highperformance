@@ -68,18 +68,28 @@ public abstract class DispatchWorkerContractTests {
 
 	[Test]
 	public void Cancellation_Stops_Worker_And_Completion_Is_Cancelled() {
-		using var w = Create(16, hook: _ => Thread.Sleep(50));
+		// The handler holds item 0 until after the cancel, so the queued items behind it must be dropped.
+		using var entered = new ManualResetEventSlim(false);
+		using var gate = new ManualResetEventSlim(false);
+		using var w = Create(16, hook: i => {
+			if (i != 0) return;
+			entered.Set();
+			gate.Wait();
+		});
 		using var cts = new CancellationTokenSource();
 		w.Start(cts.Token);
-		for (var i = 0; i < 100; i++) w.Dispatch(i);
-
-		Thread.Sleep(80); // let a couple finish
-		cts.Cancel();
+		try {
+			for (var i = 0; i < 10; i++) w.Dispatch(i);
+			Assert.That(entered.Wait(2000), Is.True);
+			cts.Cancel();
+		} finally {
+			gate.Set();
+		}
 
 		var agg = Assert.Throws<AggregateException>(() => w.Completion.Wait(2000));
 		Assert.That(agg!.InnerException, Is.InstanceOf<OperationCanceledException>());
 
-		Assert.That(w.Processed, Has.Count.LessThan(100));
+		Assert.That(w.Processed, Has.Count.LessThan(10));
 		Assert.That(w.CompletedWith, Has.Count.EqualTo(1));
 		Assert.That(w.CompletedWith[0], Is.InstanceOf<OperationCanceledException>());
 	}

@@ -182,13 +182,18 @@ public class BalancedActorHostTests {
 			host.TellDeferred(key, new Add(1));
 			if (key % 10 == 0) {
 				host.Flush();
-				Thread.Sleep(1);
+				// Pace on observed progress, not on a sleep: under load the free worker may get no CPU in a
+				// fixed pause, and then neither worker shows progress. Correct placement reaches the bar
+				// within the timeout; load-blind placement (about half on the busy worker) never does.
+				var bar = key * 3 / 4;
+				SpinWait.SpinUntil(() => Interlocked.Read(ref rec.Handled) >= bar, 500);
+				host.Flush(); // nothing staged: refreshes the sender's view of that progress
 			}
 		}
 
 		host.Flush();
 		// Let the free worker finish what it got; whatever went to the busy one stays unhandled.
-		SpinWait.SpinUntil(() => false, 300);
+		SpinWait.SpinUntil(() => Interlocked.Read(ref rec.Handled) >= keys * 3 / 4, 2_000);
 		var handledWhileBusy = Interlocked.Read(ref rec.Handled);
 		gate.Set();
 		Drain(host);

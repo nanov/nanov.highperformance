@@ -25,7 +25,7 @@ public static class MultiProducerProbe {
 		var merge = Environment.GetEnvironmentVariable("PROBE_MERGE") == "1";
 		Console.WriteLine($"ring {Ring}; handler SpinWait({spin}); message ~1 KB ref, allocated by the producer" +
 			(merge ? "; merging actor (sums)" : ""));
-		Console.WriteLine("mode       producers workers spread    ns/msg   Mmsg/s  lock-wait  held-ns/msg");
+		Console.WriteLine("mode       producers workers spread    ns/msg   Mmsg/s       wait  held-ns/msg");
 		foreach (var workers in workerCounts ?? new[] { 4, 8 })
 		foreach (var spread in new[] { Spread.Uniform, Spread.Skewed }) {
 			var seq = ActorHostBenchmarks.Generate(spread, Actors, Messages, new Random(42));
@@ -72,9 +72,12 @@ public static class MultiProducerProbe {
 					if (++n == batch || i + producers >= seq.Length) {
 						var t0 = Stopwatch.GetTimestamp();
 						if (mp is not null) {
+							// The dispatcher holds no lock: time in TellBatch is all wait (claim, full ring), and
+							// held stays 0 (hold minus wait below).
 							mp.TellBatch(items.AsSpan(0, n));
-							lockWaitTicks[id] += Stopwatch.GetTimestamp() - t0;
-							holdTicks[id] += Stopwatch.GetTimestamp() - t0;
+							var spent = Stopwatch.GetTimestamp() - t0;
+							lockWaitTicks[id] += spent;
+							holdTicks[id] += spent;
 						} else
 						lock (gate) {
 							lockWaitTicks[id] += Stopwatch.GetTimestamp() - t0;

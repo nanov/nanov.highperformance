@@ -76,6 +76,8 @@ public sealed class MpProducerPool : IDisposable {
 		_exit = true;
 		foreach (var go in _go) go.Release();
 		foreach (var t in _threads) t.Join();
+		foreach (var go in _go) go.Dispose();
+		_done.Dispose();
 	}
 
 	private void Loop(int id) {
@@ -104,6 +106,11 @@ public abstract class MpWorkerBenchmarkBase {
 			Messages[p] = new RefMsg[Batch];
 			for (var i = 0; i < Batch; i++) Messages[p][i] = new RefMsg { Key = i };
 		}
+	}
+
+	protected void CleanupProducers() {
+		Pool.Dispose();
+		Tally.Done.Dispose();
 	}
 
 	protected long RunOp(Action<int> body) {
@@ -145,11 +152,11 @@ public class MpWorkerBenchmarks : MpWorkerBenchmarkBase {
 
 	[GlobalCleanup]
 	public void Cleanup() {
-		Pool.Dispose();
 		_worker.Dispose();
+		CleanupProducers();
 	}
 
-	[Benchmark]
+	[Benchmark(Baseline = true)]
 	public long Dispatch() => RunOp(_dispatch);
 
 	[Benchmark]
@@ -187,11 +194,11 @@ public class MpWorkerBaselineBenchmarks : MpWorkerBenchmarkBase {
 
 	[GlobalCleanup]
 	public void Cleanup() {
-		Pool.Dispose();
 		_worker.Dispose();
+		CleanupProducers();
 	}
 
-	[Benchmark]
+	[Benchmark(Baseline = true)]
 	public long SpWorker_Dispatch() => RunOp(_dispatch);
 
 	[Benchmark]
