@@ -81,6 +81,7 @@ public abstract class KeyedWorkerContractTests {
 
 		var agg = Assert.Throws<AggregateException>(() => w.Completion.Wait(2000));
 		Assert.That(agg!.InnerException, Is.InstanceOf<OperationCanceledException>());
+		Assert.That(w.Delivered, Is.EqualTo(new[] { (0, 1L) }), "the keys queued behind the held one are dropped");
 		Assert.That(w.CompletedWith[0], Is.InstanceOf<OperationCanceledException>());
 	}
 

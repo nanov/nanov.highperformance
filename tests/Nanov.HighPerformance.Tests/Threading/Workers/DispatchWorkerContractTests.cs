@@ -89,7 +89,8 @@ public abstract class DispatchWorkerContractTests {
 		var agg = Assert.Throws<AggregateException>(() => w.Completion.Wait(2000));
 		Assert.That(agg!.InnerException, Is.InstanceOf<OperationCanceledException>());
 
-		Assert.That(w.Processed, Has.Count.LessThan(10));
+		// Cancel sets the stop flag on this thread before the gate opens, so the worker drops the rest.
+		Assert.That(w.Processed, Is.EqualTo(new[] { 0 }));
 		Assert.That(w.CompletedWith, Has.Count.EqualTo(1));
 		Assert.That(w.CompletedWith[0], Is.InstanceOf<OperationCanceledException>());
 	}

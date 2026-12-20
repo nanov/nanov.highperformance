@@ -166,9 +166,9 @@ public class BalancedActorHostTests {
 	}
 
 	// A worker stuck on one slow message must not keep collecting new keys: once it is above the average
-	// it is skipped, so nearly all new keys finish while it is still busy. The source is paced like a real
-	// one (a pause per poll batch): placement acts on observed progress, and a burst that outruns the
-	// workers' wake-up shows none — then every worker really does look equally loaded.
+	// it is skipped, so nearly all new keys finish while it is still busy. Placement acts on observed
+	// progress, so the source waits for some after each poll batch and refreshes its view: a burst that
+	// outruns the workers shows none, and then every worker really does look equally loaded.
 	[Test]
 	public void New_Keys_Mostly_Avoid_A_Busy_Worker_In_A_Burst() {
 		using var gate = new ManualResetEventSlim(false);
