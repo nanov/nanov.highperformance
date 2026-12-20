@@ -109,6 +109,12 @@ public sealed class BalancedActorHost<TKey, TMsg, TState, TActor> : IDisposable
 		if (_unloading.Count != 0) ReleaseUnloaded();
 	}
 
+	[MethodImpl(MethodImplOptions.NoInlining)]
+	private void FlushStaged() {
+		foreach (var worker in _workers)
+			worker.Flush();
+	}
+
 	// Forget keys whose Unload has run and that have nothing in flight. Still in flight: check again
 	// later. Idle but loaded: the Unload failed, or a later message loaded it again — it stays, resident.
 	[MethodImpl(MethodImplOptions.NoInlining)]
@@ -202,6 +208,9 @@ public sealed class BalancedActorHost<TKey, TMsg, TState, TActor> : IDisposable
 		if (w < 0 || IsIdle(w, route.End)) w = Place();
 
 		var worker = _workers[w];
+		// About to wait on a full worker: publish what is staged for the others first, or they sit idle
+		// with messages in their own rings for as long as this thread waits.
+		if (!worker.HasRoom()) FlushStaged();
 		var envelope = new SlotEnvelope<TMsg>(route.Slot, kind, msg);
 		if (!(deferred ? worker.DispatchDeferred(envelope) : worker.Dispatch(envelope))) return false;
 

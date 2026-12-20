@@ -117,6 +117,16 @@ worker.Flush();                     // end of batch: one publish, one wake
 `Flush` is required at the end of every batch: staged items are invisible to the worker until then.
 A plain `Dispatch` publishes staged items first, so order holds.
 
+A producer that feeds several workers should check `HasRoom()` before a send that could block, and
+flush what it staged for the other workers first. Otherwise those workers sit idle, with items in their
+own rings, for as long as it waits on the full one:
+
+```csharp
+if (!workers[w].HasRoom())
+  foreach (var other in workers) other.Flush();
+workers[w].DispatchDeferred(item);
+```
+
 Constructor options that tune the worker side for throughput:
 
 | Option | Default | Effect |

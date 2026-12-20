@@ -356,6 +356,20 @@ internal sealed class SpRingCore<T> : IDisposable {
 		DebugEndProduce();
 	}
 
+	/// <summary>
+	///   Producer side: would the next enqueue (plain or deferred) find a free slot without waiting? Checks
+	///   the cached Head first and refreshes it from the real Head only when the cache says "full", like
+	///   <see cref="TryReserve" />.
+	/// </summary>
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
+	internal bool HasRoom() {
+		if (_idx.Tail + _p.Staged - _p.CachedHead != _buffer.Length) return true;
+		DebugBeginProduce();
+		_p.CachedHead = Volatile.Read(ref _idx.Head);
+		DebugEndProduce();
+		return _idx.Tail + _p.Staged - _p.CachedHead != _buffer.Length;
+	}
+
 	// CommitTail(t) publishes Tail = t + 1 and runs the unchanged parked-flag signaling, so a batch is
 	// published exactly like a single item — the SIGNALING INVARIANT is untouched.
 	[MethodImpl(MethodImplOptions.AggressiveInlining)]

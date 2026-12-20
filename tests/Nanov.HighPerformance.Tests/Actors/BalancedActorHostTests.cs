@@ -202,6 +202,33 @@ public class BalancedActorHostTests {
 			"most new keys must go to the free worker");
 	}
 
+	// A sender about to wait on a full worker first publishes what it staged for the others: they must not
+	// sit idle with messages in their own rings while it waits.
+	[Test]
+	public void Staged_Messages_For_Other_Workers_Are_Published_Before_The_Sender_Waits() {
+		using var gate = new ManualResetEventSlim(false);
+		var rec = new Recorder { Gate = gate };
+		using var host = NewHost(rec, workers: 2, capacity: 16);
+		host.Start();
+		var sender = new Thread(() => {
+			host.Tell(0, new Add(1, Block: true)); // held on the gate; its slot is not released yet
+			for (var i = 0; i < 15; i++) host.Tell(0, new Add(1)); // key 0 stays put: its worker is now full
+			for (var k = 1; k <= 3; k++) host.TellDeferred(k, new Add(1)); // idle keys: the other worker, staged
+			host.TellDeferred(0, new Add(1)); // waits for key 0's worker
+		}) { IsBackground = true };
+		try {
+			sender.Start();
+			Nanov.HighPerformance.Tests.Threading.Workers.WorkerTestUtil.AwaitProgress(
+				() => (int)Interlocked.Read(ref rec.Handled), 3);
+		} finally {
+			gate.Set();
+		}
+
+		Assert.That(sender.Join(5000), Is.True);
+		Drain(host);
+		Assert.That(Interlocked.Read(ref rec.Handled), Is.EqualTo(1 + 15 + 3 + 1));
+	}
+
 	// A hot key with a backlog never splits: all of it runs on one worker, in order.
 	[Test]
 	public void A_Key_With_A_Backlog_Stays_On_Its_Worker() {

@@ -90,18 +90,16 @@ public sealed class ActorHost<TKey, TMsg, TState, TActor> : IDisposable
 	///   is full. Returns false once the host is completed or disposed.
 	/// </summary>
 	[MethodImpl(MethodImplOptions.AggressiveInlining)]
-	public bool Tell(TKey key, in TMsg msg) =>
-		_workers[WorkerOf(key)].Dispatch(new(key, EnvelopeKind.Message, msg));
+	public bool Tell(TKey key, in TMsg msg) => Send(new(key, EnvelopeKind.Message, msg), deferred: false);
 
 	/// <summary>
 	///   Like <see cref="Tell" />, but the message is staged in its worker's ring and published later, as part
 	///   of a run: on <see cref="Flush" />, automatically after a few staged messages per worker, or before
-	///   the producer would block. Workers then drain a run per wake instead of one message per wake. Call
+	///   the producer would block on any worker (every worker's staged messages then go out). Workers then drain a run per wake instead of one message per wake. Call
 	///   <see cref="Flush" /> at the end of each batch (e.g. each bounded poll of the source).
 	/// </summary>
 	[MethodImpl(MethodImplOptions.AggressiveInlining)]
-	public bool TellDeferred(TKey key, in TMsg msg) =>
-		_workers[WorkerOf(key)].DispatchDeferred(new(key, EnvelopeKind.Message, msg));
+	public bool TellDeferred(TKey key, in TMsg msg) => Send(new(key, EnvelopeKind.Message, msg), deferred: true);
 
 	/// <summary>Publish every message staged by <see cref="TellDeferred" />, on every worker.</summary>
 	public void Flush() {
@@ -129,8 +127,15 @@ public sealed class ActorHost<TKey, TMsg, TState, TActor> : IDisposable
 	/// </summary>
 	public bool Unload(TKey key) => Command(key, EnvelopeKind.Unload);
 
-	private bool Command(TKey key, EnvelopeKind kind) =>
-		_workers[WorkerOf(key)].Dispatch(new(key, kind, default!));
+	private bool Command(TKey key, EnvelopeKind kind) => Send(new(key, kind, default!), deferred: false);
+
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
+	private bool Send(in Envelope<TKey, TMsg> envelope, bool deferred) {
+		var worker = _workers[WorkerOf(envelope.Key)];
+		// About to wait on a full worker: publish what is staged for the others first (see Flush).
+		if (!worker.HasRoom()) Flush();
+		return deferred ? worker.DispatchDeferred(envelope) : worker.Dispatch(envelope);
+	}
 
 	/// <summary>
 	///   No more messages. Call on the producer thread. Publishes staged messages, then every worker drains what it has, hands every actor still in memory to the actor's

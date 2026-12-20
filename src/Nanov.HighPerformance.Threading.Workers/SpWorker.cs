@@ -91,6 +91,14 @@ public sealed class SpWorker<T, THandler> : IDisposable, IWorkerQueue
 	/// </summary>
 	public void Flush() => _core.Flush();
 
+	/// <summary>
+	///   Producer side: true if the next <see cref="Dispatch" /> or <see cref="DispatchDeferred" /> will not
+	///   wait for space. A producer that feeds several workers checks it before a send that would block, and
+	///   flushes what it staged for the others first, so they don't sit idle while it waits.
+	/// </summary>
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
+	public bool HasRoom() => _core.HasRoom();
+
 	private void RunLoop() {
 		try {
 			// Claim the whole available run, drain it item-by-item, batching the Head publishes: each

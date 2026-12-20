@@ -9,6 +9,25 @@ implication ("so don't…"). If something becomes a permanent rule, move it into
 
 ---
 
+## 2026-12-20 — A full worker stalls every producer; a side queue alone is just capacity
+
+One dispatcher thread feeds every worker, so a full worker blocks it, and every producer behind the
+shared inbox with it, even those that never send to that worker's keys.
+- **Fixed (bug):** before the sender waits on a full worker it publishes what it staged for the others
+  (`SpWorker.HasRoom()`; both hosts). Before, up to 31 staged messages per worker sat invisible while
+  the sender waited: the other workers idled with work in their own rings.
+- **Rejected:** a per-worker overflow queue on the sender that still blocks when it fills. It is the
+  tail of the worker's FIFO, i.e. a bigger ring: it postpones the stall, nothing more. Skipping
+  stuck messages inside the inbox ring is worse (contiguous Head pins it one lap later).
+- **The real lever is who blocks, not queue size (enhancement, not built):** a dispatcher that never
+  waits on a worker ring, parks messages per worker, and charges each parked message to its source
+  (one handle per Kafka partition, limit 32–64). Only sources feeding the stuck keys block. With a
+  slow actor whose keys arrive from every source, all still block eventually: irreducible with
+  bounded memory.
+- **Amplifier (enhancement, cheap):** Done is published every 32 handled or at run end, and Batched
+  release frees slots every capacity/2; a slow actor means no run end, so keys A already handled
+  stay pinned to A. Publish Done and free slots per item while the sender waits on that worker.
+
 ## 2026-12-20 — Merging actor messages: on the workers, not the dispatcher
 
 An actor opts in with `static bool Merges => true` + `static bool TryMerge(key, ref pending, in next)`

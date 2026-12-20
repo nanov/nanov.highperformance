@@ -21,6 +21,7 @@ public class ActorHostTests {
 		public volatile bool FailOnError;
 		public int OrderViolations;
 		public long Handled;
+		public ManualResetEventSlim? Gate; // when set, messages with Block wait on it
 
 		public int LoadsOf(int key) => Loads.GetValueOrDefault(key);
 		public int SavesOf(int key) => Saves.GetValueOrDefault(key);
@@ -33,8 +34,8 @@ public class ActorHostTests {
 	}
 
 	// Message: add Amount to the key's total; Seq is the per-key sequence number (-1 = unchecked);
-	// Throw = fail on this message.
-	private readonly record struct Add(long Amount, long Seq = -1, bool Throw = false);
+	// Throw = fail on this message; Block = wait on the recorder's gate.
+	private readonly record struct Add(long Amount, long Seq = -1, bool Throw = false, bool Block = false);
 
 	private readonly struct CountingActor : IActor<int, Add, Counter> {
 		private readonly Recorder _rec;
@@ -61,6 +62,7 @@ public class ActorHostTests {
 
 		public void Receive(int key, ref Counter state, in Add msg) {
 			if (msg.Throw) throw new InvalidOperationException("actor failed");
+			if (msg.Block) _rec.Gate!.Wait();
 			if (msg.Seq >= 0) {
 				if (msg.Seq != state.LastSeq + 1) Interlocked.Increment(ref _rec.OrderViolations);
 				state.LastSeq = msg.Seq;
@@ -87,6 +89,35 @@ public class ActorHostTests {
 	}
 
 	// --- messages ----------------------------------------------------------------------------------
+
+	// A sender about to wait on a full worker first publishes what it staged for the others: they must not
+	// sit idle with messages in their own rings while it waits.
+	[Test]
+	public void Staged_Messages_For_Other_Workers_Are_Published_Before_The_Sender_Waits() {
+		using var gate = new ManualResetEventSlim(false);
+		var rec = new Recorder { Gate = gate };
+		using var host = NewHost(rec, workers: 2, capacity: 16);
+		var full = Enumerable.Range(0, 100).First(k => host.WorkerOf(k) == 0);
+		var others = Enumerable.Range(0, 100).Where(k => host.WorkerOf(k) == 1).Take(3).ToArray();
+		host.Start();
+		var sender = new Thread(() => {
+			host.Tell(full, new Add(1, Block: true)); // held on the gate; its slot is not released yet
+			for (var i = 0; i < 15; i++) host.Tell(full, new Add(1)); // worker 0's ring is now full
+			foreach (var key in others) host.TellDeferred(key, new Add(1)); // staged for worker 1 (< 4)
+			host.TellDeferred(full, new Add(1)); // waits for worker 0
+		}) { IsBackground = true };
+		try {
+			sender.Start();
+			Nanov.HighPerformance.Tests.Threading.Workers.WorkerTestUtil.AwaitProgress(
+				() => (int)Interlocked.Read(ref rec.Handled), others.Length);
+		} finally {
+			gate.Set();
+		}
+
+		Assert.That(sender.Join(5000), Is.True);
+		Drain(host);
+		Assert.That(rec.Handled, Is.EqualTo(1 + 15 + others.Length + 1));
+	}
 
 	[Test]
 	public void State_Persists_Per_Key_Across_Messages() {
