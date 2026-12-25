@@ -9,6 +9,26 @@ implication ("so don't…"). If something becomes a permanent rule, move it into
 
 ---
 
+## 2026-12-25 — The dispatcher never waits for one worker (preferred over the router)
+
+Decided: `ActorDispatcher` stays the one multi-producer front, fixed so a stuck worker holds up only the
+senders to the stuck actor. How it works: `docs/actors/DESIGN.md` section 5.6.
+- **Charge the key, not the source.** The entry below planned a handle per source. A budget per key
+  needs no API change and also covers sources that send to everything (HTTP).
+- **Parking alone wasn't enough.** Actors that were merely queued behind the stuck one stayed pinned to
+  it, their budgets filled, and everyone blocked within a second (119 trapped keys, ring 128). Hence the
+  rescue: `SpRingCore.BeginRecall` stops the consumer, the sender moves its untaken messages.
+- **Rescue by time, never by progress.** The first version called a worker stuck once the others had
+  finished 256 messages (~5 µs). It fired on busy workers and made the normal case 10–30× slower, since
+  each recall interrupts every core (~0.2 ms). It also never fired once traffic stopped. Now a 5 ms
+  one-shot timer, armed only while work is unfinished.
+- Measured (M4 Pro, machine at load 15–45, old and new alternated): normal case no slower than before
+  (~20–50 ns/msg either way), latency medians equal. One actor stuck for 2 s: before, both sources stopped
+  within 0–0.7 s; now 500k/s and 5k/s run at full rate, the second source's p99 0.3–3 ms. Quiet-machine
+  and Linux/x64 numbers still to do.
+- **Untested:** the signal in `BalancedWorker.OnBatchEnd`. Removing it fails no test (the losing window is
+  a few ns); it is there on the ordering argument in its comment.
+
 ## 2026-12-20 — A full worker stalls every producer; a side queue alone is just capacity
 
 One dispatcher thread feeds every worker, so a full worker blocks it, and every producer behind the

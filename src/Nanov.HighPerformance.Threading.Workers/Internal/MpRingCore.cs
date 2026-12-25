@@ -93,6 +93,7 @@ internal sealed class MpRingCore<T> : IDisposable {
 	private readonly Thread _thread;
 	private volatile bool _completed;
 	private volatile bool _stop;
+	private volatile bool _batchEndRequested; // see RequestBatchEnd
 	private int _completeClaimed; // 0/1: the first TryComplete wins
 	private Exception? _completeException;
 	private CancellationToken _ct;
@@ -181,6 +182,32 @@ internal sealed class MpRingCore<T> : IDisposable {
 		SlotRef(seq) = item;
 		Publish(seq, seq + 1);
 		return true;
+	}
+
+	/// <summary><see cref="TryEnqueue" /> that never waits: false if the ring is full, or once closing.</summary>
+	internal bool TryEnqueueNow(T item) {
+		while (true) {
+			var tail = Volatile.Read(ref _idx.Tail);
+			if (_completed || _stop || tail < 0) return false;
+			var wrap = tail + 1 - _buffer.Length;
+			if (wrap > Volatile.Read(ref _idx.CachedHead) && !HasSpace(wrap)) return false;
+			if (Interlocked.CompareExchange(ref _idx.Tail, tail + 1, tail) == tail) {
+				SlotRef(tail) = item;
+				Publish(tail, tail + 1);
+				return true;
+			}
+
+			Thread.SpinWait(ClaimBackoff);
+		}
+	}
+
+	/// <summary>
+	///   Any thread: make the consumer leave its wait once with an empty claim. Signalled like shutdown:
+	///   flag, then an unconditional Set; the wait loop reads the flag after every Reset.
+	/// </summary>
+	internal void RequestBatchEnd() {
+		_batchEndRequested = true;
+		_itemEvt.Set();
 	}
 
 	/// <summary>
@@ -324,7 +351,9 @@ internal sealed class MpRingCore<T> : IDisposable {
 	/// <summary>
 	///   Wait until the claim that starts at <paramref name="head" /> is published: spin, then park while
 	///   the ring is empty. <paramref name="head" /> must be published (<see cref="PublishHead" />) first.
-	///   False to exit: hard stop, or soft complete with the ring drained and closed.
+	///   False to exit: hard stop, or soft complete with the ring drained and closed. True with
+	///   <paramref name="end" /> equal to <paramref name="head" />: nothing published, but
+	///   <see cref="RequestBatchEnd" /> was called.
 	/// </summary>
 	[MethodImpl(MethodImplOptions.NoInlining)]
 	internal bool WaitForClaim(long head, out long end) {
@@ -338,6 +367,12 @@ internal sealed class MpRingCore<T> : IDisposable {
 
 			end = Volatile.Read(ref PublishedRef(head));
 			if (end > head) return true;
+			if (_batchEndRequested) {
+				_batchEndRequested = false; // before the caller acts on it: a later request is a new one
+				end = head;
+				return true;
+			}
+
 			if (_completed) {
 				// Drained after TryComplete: close the ring. A producer that claimed first makes the CAS
 				// fail; its claim is published shortly and drained.

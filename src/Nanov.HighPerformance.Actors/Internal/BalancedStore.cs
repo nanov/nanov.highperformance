@@ -82,6 +82,9 @@ internal sealed class SlotStore<TKey, TState> {
 		_free.Push(slot);
 	}
 
+	/// <summary>Sender only: the key that has <paramref name="slot" />.</summary>
+	public TKey KeyOf(int slot) => ChunkOf(slot).Keys[slot & ChunkMask];
+
 	/// <summary>Sender only, once the key is idle (its worker's done count, acquired, covers it).</summary>
 	public bool IsLoaded(int slot) => ChunkOf(slot).Loaded[slot & ChunkMask];
 
@@ -95,6 +98,11 @@ internal sealed class SlotStore<TKey, TState> {
 [StructLayout(LayoutKind.Explicit, Size = 256)]
 internal struct PaddedCursor {
 	[FieldOffset(128)] public int Value;
+}
+
+[StructLayout(LayoutKind.Explicit, Size = 256)]
+internal struct PaddedPosition {
+	[FieldOffset(128)] public long Value;
 }
 
 /// <summary>
@@ -117,15 +125,30 @@ internal sealed class BalancedWorker<TKey, TMsg, TState, TActor>
 
 	private readonly SlotStore<TKey, TState> _store;
 	private readonly BalancedShared _shared;
+	private readonly int _index;
 	private TActor _actor;
 	private int _handled;
 	private int _published;
 	private PaddedCursor _done;
+	private PaddedPosition _running;
 
-	public BalancedWorker(TActor actor, SlotStore<TKey, TState> store, BalancedShared shared) {
+	public BalancedWorker(TActor actor, SlotStore<TKey, TState> store, BalancedShared shared, int index) {
 		_actor = actor;
+		_index = index;
 		_store = store;
 		_shared = shared;
+	}
+
+	/// <summary>
+	///   The envelope this worker is handling, or handled last: its position (1-based, like the sent and
+	///   done counts) and its slot. Everything before that position is finished, and its state writes are
+	///   visible to whoever reads this. Not for merging actors, which hold messages back.
+	/// </summary>
+	public (int Position, int Slot) Running {
+		get {
+			var word = Volatile.Read(ref _running.Value);
+			return ((int)(word >> 32), (int)word);
+		}
 	}
 
 	/// <summary>Envelopes finished by this worker, as last published. Read by the sender.</summary>
@@ -138,6 +161,7 @@ internal sealed class BalancedWorker<TKey, TMsg, TState, TActor>
 			return;
 		}
 
+		Volatile.Write(ref _running.Value, (long)(_handled + 1) << 32 | (uint)envelope.Slot);
 		if (envelope.Kind == EnvelopeKind.Message)
 			Receive(envelope.Slot, in envelope.Msg);
 		else
@@ -149,6 +173,14 @@ internal sealed class BalancedWorker<TKey, TMsg, TState, TActor>
 	public void OnBatchEnd() {
 		if (TActor.Merges) DeliverPending();
 		if (_handled != _published) Publish();
+		// The ring's head was published (and fenced) before this run end, so either this read sees the
+		// dispatcher waiting for room, or its recheck after raising the flag sees the room.
+		SignalRoomIfAwaited();
+	}
+
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
+	private void SignalRoomIfAwaited() {
+		if (Volatile.Read(ref _shared.RoomAwaited[_index].Value) != 0) _shared.SignalRoom(_index);
 	}
 
 	// Merging: a message is held back until the run ends (or the window fills), and later messages for the
@@ -222,6 +254,7 @@ internal sealed class BalancedWorker<TKey, TMsg, TState, TActor>
 	private void Publish() {
 		_published = _handled;
 		Volatile.Write(ref _done.Value, _handled);
+		SignalRoomIfAwaited(); // a long run of slow messages frees slots before it ends
 	}
 
 	[MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -309,6 +342,28 @@ internal sealed class BalancedWorker<TKey, TMsg, TState, TActor>
 
 /// <summary>Counters shared by the balanced host's workers (cold paths only).</summary>
 internal sealed class BalancedShared {
+	public BalancedShared(int workers) => RoomAwaited = new PaddedCursor[workers];
+
+	/// <summary>Per worker, 1 while the dispatcher wants to hear about room in its ring; the worker clears it.</summary>
+	public readonly PaddedCursor[] RoomAwaited;
+
+	/// <summary>A worker signalled room since the dispatcher last looked.</summary>
+	public PaddedCursor RoomSignalled;
+
+	/// <summary>The dispatcher waits here when no worker has room.</summary>
+	public readonly ManualResetEventSlim Room = new(false);
+
+	/// <summary>Wakes the dispatcher when it waits for messages instead.</summary>
+	public Action? OnRoom;
+
+	[MethodImpl(MethodImplOptions.NoInlining)]
+	public void SignalRoom(int worker) {
+		if (Interlocked.Exchange(ref RoomAwaited[worker].Value, 0) == 0) return;
+		Volatile.Write(ref RoomSignalled.Value, 1);
+		Room.Set();
+		OnRoom?.Invoke();
+	}
+
 	public int Resident;
 	public int Running;
 	public bool Aborted;

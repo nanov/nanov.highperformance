@@ -25,6 +25,8 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="Nanov.HighPerformance.Tests" />
+    <!-- SpRingCore.BeginRecall. The two packages must ship in lockstep. -->
+    <InternalsVisibleTo Include="Nanov.HighPerformance.Actors" />
   </ItemGroup>
 
 </Project>

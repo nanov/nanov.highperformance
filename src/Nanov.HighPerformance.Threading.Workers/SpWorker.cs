@@ -99,6 +99,9 @@ public sealed class SpWorker<T, THandler> : IDisposable, IWorkerQueue
 	[MethodImpl(MethodImplOptions.AggressiveInlining)]
 	public bool HasRoom() => _core.HasRoom();
 
+	/// <summary>The ring, for the actor hosts' recall of messages from a stuck worker.</summary>
+	internal SpRingCore<T> Core => _core;
+
 	private void RunLoop() {
 		try {
 			// Claim the whole available run, drain it item-by-item, batching the Head publishes: each

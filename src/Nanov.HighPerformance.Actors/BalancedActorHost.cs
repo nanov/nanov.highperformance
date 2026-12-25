@@ -30,10 +30,14 @@ using Nanov.HighPerformance.Threading.Workers;
 public sealed class BalancedActorHost<TKey, TMsg, TState, TActor> : IDisposable
 	where TKey : notnull, IEquatable<TKey>
 	where TActor : struct, IActor<TKey, TMsg, TState> {
+	private const int StallAfter = 64; // above the workers' done-publish step (32)
+	private const int CheckEveryMs = 5; // a rescue costs about 0.2 ms: it interrupts every core of the process
+	private const int ChecksBetweenRescues = 10;
+
 	private readonly SpWorker<SlotEnvelope<TMsg>, BalancedHandler<TKey, TMsg, TState, TActor>>[] _workers;
 	private readonly BalancedWorker<TKey, TMsg, TState, TActor>[] _sides;
 	private readonly SlotStore<TKey, TState> _store;
-	private readonly BalancedShared _shared = new();
+	private readonly BalancedShared _shared;
 	private readonly RouteTable<TKey> _routes;
 	private readonly List<TKey> _unloading = new(); // keys sent an Unload, not yet released
 	private readonly Task _completion;
@@ -45,6 +49,19 @@ public sealed class BalancedActorHost<TKey, TMsg, TState, TActor> : IDisposable
 	private int _totalSent; // sum of _sent
 	private int _totalKnownDone; // sum of _knownDone
 	private int _completed;
+
+	// Stall detection (Stalled): each worker's done count when it last moved, and everyone's at that time.
+	private readonly int[] _movedAt;
+	private readonly int[] _totalWhenMoved;
+
+	// Dispatcher only (Post).
+	private ParkingLot<TMsg>? _parked;
+	private CancellationToken _stop;
+	private Timer? _checkTimer; // one-shot, armed at a run end while work is unfinished (CheckStalls)
+	private bool _checkArmed;
+	private int _checkDue; // set by the timer
+	private readonly int[] _doneAtCheck; // per worker: its done count at the last check
+	private readonly int[] _checksToSkip; // per worker: checks left before a rescue; -1 while it moves
 
 	/// <param name="actor">The actor behaviour; copied into every worker.</param>
 	/// <param name="workerCount">Number of workers (threads).</param>
@@ -64,12 +81,16 @@ public sealed class BalancedActorHost<TKey, TMsg, TState, TActor> : IDisposable
 		_routes = new(expectedActors);
 		_sent = new int[workerCount];
 		_knownDone = new int[workerCount];
-		_shared.Running = workerCount;
+		_movedAt = new int[workerCount];
+		_totalWhenMoved = new int[workerCount];
+		_doneAtCheck = new int[workerCount];
+		_checksToSkip = new int[workerCount];
+		_shared = new(workerCount) { Running = workerCount };
 		_workers = new SpWorker<SlotEnvelope<TMsg>, BalancedHandler<TKey, TMsg, TState, TActor>>[workerCount];
 		_sides = new BalancedWorker<TKey, TMsg, TState, TActor>[workerCount];
 		var completions = new Task[workerCount];
 		for (var i = 0; i < workerCount; i++) {
-			_sides[i] = new(actor, _store, _shared);
+			_sides[i] = new(actor, _store, _shared, i);
 			_workers[i] = new(new(_sides[i]), capacity, $"actor-worker-{i}", ProducerRelease.Batched,
 				Math.Max(1, capacity / 2));
 			completions[i] = _workers[i].Completion;
@@ -219,6 +240,333 @@ public sealed class BalancedActorHost<TKey, TMsg, TState, TActor> : IDisposable
 		return true;
 	}
 
+	// --- sending without waiting on one worker (ActorDispatcher) --------------------------------------
+
+	/// <summary>
+	///   Switch to <see cref="Post" />, before <see cref="Start" />: the caller is a dispatcher that many
+	///   producers depend on. <paramref name="wake" /> makes the caller run <see cref="FlushPosted" /> soon; it is
+	///   called from other threads, when a full worker that has parked messages gets room and for stall checks.
+	/// </summary>
+	internal ParkingLot<TMsg> EnableParking(Action wake) {
+		_shared.OnRoom = wake;
+		_checkTimer = new(_ => {
+			Volatile.Write(ref _checkDue, 1);
+			wake();
+		}, null, Timeout.Infinite, Timeout.Infinite);
+		return _parked = new(_workers.Length, Math.Max(256, _workers[0].Capacity), TActor.Merges);
+	}
+
+	/// <summary>Start for a dispatcher: <paramref name="stop" /> also ends its waits for room.</summary>
+	internal void StartPosting(CancellationToken stop) {
+		_stop = stop;
+		Start(stop);
+	}
+
+	/// <summary>
+	///   Like <see cref="TellDeferred" />, for any kind, but never waits for one particular worker: a message
+	///   for a key pinned to a full worker is parked behind that worker's ring, an idle key goes to a worker
+	///   that has room. Waits only while NO worker has room (the host as a whole is saturated).
+	///   <para>
+	///     A parked message is already part of its worker's sequence: it takes the next sent position, as if
+	///     the ring were longer. So the idle test, the backlogs and eviction need no special case: a key with a
+	///     parked message can't look idle, since its worker's done count can't have reached it. Order holds
+	///     because while anything is parked for a worker, everything new for it parks behind that.
+	///   </para>
+	/// </summary>
+	internal bool Post(TKey key, EnvelopeKind kind, in TMsg msg) {
+		if (Volatile.Read(ref _completed) != 0) return false;
+		if (Volatile.Read(ref _shared.RoomSignalled.Value) != 0) PumpParked();
+		ref var route = ref _routes.GetOrAdd(key, out var exists);
+		if (!exists) route.Slot = _store.Add(key);
+
+		var w = route.Worker;
+		var idle = w < 0 || IsIdle(w, route.End);
+		if (idle) w = Place();
+		var envelope = new SlotEnvelope<TMsg>(route.Slot, kind, msg);
+		if (!(CanSend(w) ? Stage(ref route, w, in envelope) : PostSlow(key, ref route, w, idle, in envelope)))
+			return false;
+		if (kind == EnvelopeKind.Unload) _unloading.Add(key);
+		return true;
+	}
+
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
+	private bool CanSend(int w) => _parked!.CountOf(w) == 0 && _workers[w].HasRoom();
+
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
+	private bool Stage(ref Route route, int w, in SlotEnvelope<TMsg> envelope) {
+		if (!_workers[w].DispatchDeferred(envelope)) return false;
+		Sent(ref route, w);
+		return true;
+	}
+
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
+	private void Sent(ref Route route, int w) {
+		route.Worker = w;
+		route.End = ++_sent[w];
+		_totalSent++;
+	}
+
+	[MethodImpl(MethodImplOptions.NoInlining)]
+	private bool PostSlow(TKey key, ref Route route, int w, bool idle, in SlotEnvelope<TMsg> envelope) {
+		while (true) {
+			if (_parked!.CountOf(w) != 0) PumpParked();
+			var stalled = Stalled(w);
+			if (CanSend(w) && !(idle && stalled && AnyHealthy())) return Stage(ref route, w, in envelope);
+			var other = LeastLoadedWithRoom();
+			if (other >= 0) {
+				if (idle) return Stage(ref route, other, in envelope);
+				Park(key, ref route, w, in envelope);
+				return true;
+			}
+
+			// Saturated: every healthy worker's ring is full, so waiting holds up nobody who could be served.
+			// Parking here would only turn the inbox into a longer queue.
+			if (!WaitForRoom(parkedOnly: false)) return false;
+			PumpParked();
+		}
+	}
+
+	// Worker w is stuck in one message. Messages for other actors that it has not taken yet would wait for
+	// it, and pin those actors to it: move them, and what is parked for the same actors, to other workers.
+	//
+	// Safe because w can't take anything during the recall, and Running says what it is on: position p.
+	// Everything before p is finished, so an actor other than p's has nothing in flight on w except what
+	// this loop moves, and it moves all of it, in order (ring first, then parked). A slot it empties keeps
+	// its place in the ring as a Moved envelope, so positions, counts and slot release are untouched. If
+	// Running and the recall disagree, w is between two messages: it isn't stuck, leave it.
+	[MethodImpl(MethodImplOptions.NoInlining)]
+	private void Rescue(int w) {
+		if (LeastLoaded(except: w) < 0) return;
+
+		var ring = _workers[w].Core;
+		ring.BeginRecall(out var from, out var to);
+		try {
+			var (position, stuck) = _sides[w].Running;
+			if (position != from) return;
+			Finished(w, position - 1);
+			_movedAt[w] = _doneAtCheck[w] = _knownDone[w]; // news to the sender, not a move: w stays stalled
+			for (var i = from; i != to; i++) {
+				ref var envelope = ref ring.GetSlotRef(i);
+				if (envelope.Slot == stuck || envelope.Kind == EnvelopeKind.Moved) continue;
+				Move(w, in envelope);
+				envelope = new(stuck, EnvelopeKind.Moved, default!);
+			}
+
+			// Parked messages have the positions after the ring's: hand out new ones to those that stay.
+			var parked = _parked!.CountOf(w);
+			_sent[w] -= parked;
+			_totalSent -= parked;
+			for (; parked > 0; parked--) {
+				var envelope = _parked.Unpark(w);
+				if (envelope.Slot != stuck) {
+					Move(w, in envelope);
+					continue;
+				}
+
+				ref var route = ref RouteOf(stuck, out var hash);
+				_parked.Park(w, in envelope, hash);
+				Sent(ref route, w);
+			}
+		}
+		finally {
+			ring.EndRecall();
+		}
+
+		_parked.Released();
+	}
+
+	// To the worker the actor already moved to, or to a new one if this is its first message to move.
+	private void Move(int from, in SlotEnvelope<TMsg> envelope) {
+		ref var route = ref RouteOf(envelope.Slot, out var hash);
+		var w = route.Worker;
+		if (w == from) w = LeastLoaded(except: from);
+		if (w < 0) w = from == 0 ? 1 : 0; // the last healthy worker stalled meanwhile: any other will do
+		if (CanSend(w)) {
+			Stage(ref route, w, in envelope);
+			return;
+		}
+
+		_parked!.Park(w, in envelope, hash);
+		Sent(ref route, w);
+		AwaitRoom(w); // room already: the next Post to w, or this run's end, pumps
+	}
+
+	private ref Route RouteOf(int slot, out int hash) {
+		var key = _store.KeyOf(slot);
+		hash = key.GetHashCode();
+		return ref _routes.Find(key);
+	}
+
+	// The healthy worker with the shortest queue, or -1.
+	private int LeastLoaded(int except) {
+		var best = -1;
+		for (var w = 0; w < _workers.Length; w++)
+			if (w != except && !Stalled(w) && (best < 0 || Backlog(w) < Backlog(best))) best = w;
+		return best;
+	}
+
+	private int LeastLoadedWithRoom() {
+		var best = -1;
+		for (var w = 0; w < _workers.Length; w++)
+			if (CanSend(w) && !Stalled(w) && (best < 0 || Backlog(w) < Backlog(best))) best = w;
+		return best;
+	}
+
+	private bool AnyHealthy() => LeastLoaded(except: -1) >= 0;
+
+	private void Park(TKey key, ref Route route, int w, in SlotEnvelope<TMsg> envelope) {
+		if (TActor.Merges && envelope.Kind == EnvelopeKind.Message) {
+			ref var pending = ref _parked!.Foldable(envelope.Slot);
+			if (!Unsafe.IsNullRef(ref pending) && TryFold(key, ref pending, in envelope.Msg)) return;
+		}
+
+		_parked!.Park(w, in envelope, key.GetHashCode());
+		Sent(ref route, w);
+		if (AwaitRoom(w)) PumpParked();
+	}
+
+	private static bool TryFold(TKey key, ref TMsg pending, in TMsg next) {
+		try {
+			return TActor.TryMerge(key, ref pending, in next);
+		}
+		catch {
+			return false; // kept apart; the worker's own TryMerge reports it if it throws there too
+		}
+	}
+
+	// Ask worker w to signal room. True if there is some already (then nothing may signal it).
+	private bool AwaitRoom(int w) {
+		Volatile.Write(ref _shared.RoomAwaited[w].Value, 1);
+		Interlocked.MemoryBarrier(); // the flag before the ring's head: see BalancedWorker.OnBatchEnd
+		return _workers[w].HasRoom();
+	}
+
+	// Move parked messages into their workers' rings as far as those have room.
+	[MethodImpl(MethodImplOptions.NoInlining)]
+	private void PumpParked() {
+		Volatile.Write(ref _shared.RoomSignalled.Value, 0); // before looking: a later signal is a new one
+		if (_parked!.Total == 0) return;
+		var moved = false;
+		for (var w = 0; w < _workers.Length; w++) {
+			if (_parked.CountOf(w) == 0) continue;
+			var worker = _workers[w];
+			do {
+				while (_parked.CountOf(w) != 0 && worker.HasRoom()) {
+					worker.DispatchDeferred(_parked.Unpark(w)); // false only on a hard stop, which drops it anyway
+					moved = true;
+				}
+
+				worker.Flush();
+			} while (_parked.CountOf(w) != 0 && AwaitRoom(w));
+		}
+
+		if (moved) _parked.Released();
+	}
+
+	// Wait until a worker has room: a healthy one (any, if none is), or one with parked messages. A stalled
+	// worker's room doesn't count, but its next signal does: it moves again. False on a hard stop.
+	private bool WaitForRoom(bool parkedOnly) {
+		FlushStaged();
+		for (var spins = 0; spins < 100; spins++) {
+			if (AnyRoom(parkedOnly, arm: false)) return true;
+			if (_stop.IsCancellationRequested) return false;
+			Thread.SpinWait(10);
+		}
+
+		while (true) {
+			_shared.Room.Reset(); // before arming: a signal that this erases is seen by the recheck
+			if (AnyRoom(parkedOnly, arm: true)) return true;
+			try {
+				_shared.Room.Wait(_stop);
+			}
+			catch (OperationCanceledException) {
+				return false;
+			}
+		}
+	}
+
+	private bool AnyRoom(bool parkedOnly, bool arm) {
+		var healthyOnly = !parkedOnly && AnyHealthy();
+		var found = false;
+		for (var w = 0; w < _workers.Length; w++) {
+			if (parkedOnly && _parked!.CountOf(w) == 0) continue;
+			if ((arm ? AwaitRoom(w) : _workers[w].HasRoom()) && !(healthyOnly && Stalled(w))) found = true;
+		}
+
+		return found;
+	}
+
+	/// <summary>End of a dispatcher run: move what can move, then <see cref="Flush" />.</summary>
+	internal void FlushPosted() {
+		if (Volatile.Read(ref _checkDue) != 0 || RescueAlways) CheckStalls();
+		if (_parked!.Total != 0) PumpParked();
+		Flush();
+		if (!_checkArmed && _totalSent != _totalKnownDone) {
+			_checkArmed = true;
+			_checkTimer!.Change(CheckEveryMs, Timeout.Infinite);
+		}
+	}
+
+	/// <summary>
+	///   Tests: rescue from every worker at every run end, stuck or not. Moving workers are what a rescue
+	///   must recognise and leave alone, and in normal use it hardly ever meets one.
+	/// </summary>
+	internal bool RescueAlways { get; init; }
+
+	/// <summary>Dispatcher thread, after its last run: no more stall checks.</summary>
+	internal void StopChecks() => _checkTimer!.Dispose();
+
+	// Every CheckEveryMs while work is unfinished: a worker that finished nothing since the last check is
+	// stuck. Placement passes over it from now on (Stalled), and what waits behind its current message goes
+	// to the others. By time, not by the others' progress: when traffic stops, nothing else would free the
+	// messages behind a stuck one. All are marked before any rescue, so that none is rescued onto another
+	// stuck worker.
+	[MethodImpl(MethodImplOptions.NoInlining)]
+	private void CheckStalls() {
+		Volatile.Write(ref _checkDue, 0);
+		_checkArmed = false;
+		for (var w = 0; w < _workers.Length; w++) {
+			Refresh(w);
+			if (Backlog(w) != 0 && _knownDone[w] == _doneAtCheck[w]) {
+				_movedAt[w] = _knownDone[w];
+				_totalWhenMoved[w] = _totalKnownDone - StallAfter * _workers.Length;
+				if (_checksToSkip[w] < 0) _checksToSkip[w] = 0;
+			} else {
+				_checksToSkip[w] = -1;
+			}
+
+			_doneAtCheck[w] = _knownDone[w];
+		}
+
+		if (TActor.Merges) return;
+		for (var w = 0; w < _workers.Length; w++) {
+			if (_checksToSkip[w] < 0 && !RescueAlways) continue;
+			if (_checksToSkip[w] > 0 && !RescueAlways) {
+				_checksToSkip[w]--;
+				continue;
+			}
+
+			// Look again now and then: a key may have been placed here while every worker was stalled.
+			_checksToSkip[w] = ChecksBetweenRescues;
+			Rescue(w);
+		}
+	}
+
+	/// <summary>Before <see cref="TryComplete" />: wait until nothing is parked. False on a hard stop.</summary>
+	internal bool DrainParked() {
+		while (_parked!.Total != 0) {
+			PumpParked();
+			if (_parked.Total != 0 && !WaitForRoom(parkedOnly: true)) return false;
+		}
+
+		return true;
+	}
+
+	/// <summary>Messages parked right now. Racy off the dispatcher thread (tests, probes).</summary>
+	internal int ParkedCount => _parked?.Total ?? 0;
+
+	// --- placement ------------------------------------------------------------------------------------
+
 	// Everything the key sent to worker w is finished? The cached count only ever lags, so a "yes" from
 	// it is final; on "no" refresh it once (acquire: the worker's state writes for those envelopes are
 	// then visible to whoever gets the key next, through this thread's next ring publish).
@@ -232,7 +580,13 @@ public sealed class BalancedActorHost<TKey, TMsg, TState, TActor> : IDisposable
 	// Acquire the worker's done count (see IsIdle) and keep the running total in step.
 	[MethodImpl(MethodImplOptions.AggressiveInlining)]
 	private void Refresh(int w) {
-		var done = _sides[w].Done;
+		Finished(w, _sides[w].Done);
+	}
+
+	// Never back: Rescue may know of more finished messages than the worker has published.
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
+	private void Finished(int w, int done) {
+		if (done - _knownDone[w] <= 0) return;
 		_totalKnownDone += done - _knownDone[w];
 		_knownDone[w] = done;
 	}
@@ -248,16 +602,31 @@ public sealed class BalancedActorHost<TKey, TMsg, TState, TActor> : IDisposable
 	}
 
 	// Next in turn at or below the average; one always exists in a fresh view, but the view may be stale,
-	// so fall back to the least loaded in it.
+	// so fall back to the least loaded in it. A worker that has stopped moving is passed over: a long hook
+	// holds one message, so its queue looks short, and every key placed there would wait for it.
 	private int NextAtOrBelowAverage(ref bool mayRefresh) {
 		var best = -1;
 		for (var i = 0; i < _workers.Length; i++) {
 			var w = NextInTurn();
-			if (AtOrBelowAverage(w, ref mayRefresh)) return w;
+			if (AtOrBelowAverage(w, ref mayRefresh) && !Stalled(w)) return w;
 			if (best < 0 || Backlog(w) < Backlog(best)) best = w;
 		}
 
-		return best;
+		return Stalled(best) && LeastLoaded(except: best) is var healthy and >= 0 ? healthy : best;
+	}
+
+	// Has worker w, with work waiting, finished nothing while the host finished StallAfter messages per
+	// worker? Counted in the others' progress, not in time: no clock on this path, and it scales with load.
+	private bool Stalled(int w) {
+		if (Backlog(w) != 0 && _knownDone[w] == _movedAt[w]) {
+			if (_totalKnownDone - _totalWhenMoved[w] < StallAfter * _workers.Length) return false;
+			Refresh(w);
+			if (_knownDone[w] == _movedAt[w]) return true;
+		}
+
+		_movedAt[w] = _knownDone[w];
+		_totalWhenMoved[w] = _totalKnownDone;
+		return false;
 	}
 
 	[MethodImpl(MethodImplOptions.AggressiveInlining)]

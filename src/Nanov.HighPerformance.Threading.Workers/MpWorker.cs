@@ -68,6 +68,19 @@ public sealed class MpWorker<T, THandler> : IDisposable, IWorkerQueue
 	/// </summary>
 	public bool DispatchBatch(ReadOnlySpan<T> items) => _core.TryEnqueueBatch(items);
 
+	/// <summary>
+	///   <see cref="Dispatch" /> that never waits: false if the ring is full (retry later), or once completed
+	///   or disposed.
+	/// </summary>
+	public bool TryDispatch(T item) => _core.TryEnqueueNow(item);
+
+	/// <summary>
+	///   Have the worker thread call the handler's <c>OnBatchEnd</c> soon, even if no items arrive: at its
+	///   next run end, or now if it is waiting. Any thread; requests made before it runs fold into one. For a
+	///   handler that also has work that doesn't come through the ring.
+	/// </summary>
+	public void RequestBatchEnd() => _core.RequestBatchEnd();
+
 	private void RunLoop() {
 		try {
 			var step = _core.ReleaseStep;
@@ -98,6 +111,8 @@ public sealed class MpWorker<T, THandler> : IDisposable, IWorkerQueue
 				}
 
 				inRun = true;
+				if (end == head) continue; // RequestBatchEnd: an empty run
+
 				do {
 					var item = _core.Take(head);
 					head++;

@@ -28,8 +28,16 @@ public readonly struct ActorMessage<TKey, TMsg> {
 ///   <para>
 ///     Producers should send batches (<see cref="TellBatch" />, e.g. one per poll): a batch costs one
 ///     claim on the dispatcher's ring and reaches the host as one run, published to the workers in one
-///     flush. The dispatcher places about one message per 80 ns (M4, measured): more producers help
-///     while their own per-message work (deserialization) costs more than that.
+///     flush. More producers help while their own per-message work (deserialization) costs more
+///     than the dispatcher's placement.
+///   </para>
+///   <para>
+///     BACK-PRESSURE is per actor. The dispatcher never waits for one worker: when a worker is full (stuck
+///     in a long hook, or behind on a hot actor), messages for the actors it holds are parked, and
+///     everything else goes on. An actor has a budget of parked messages; once it is used up, the threads
+///     that send to that actor wait in <see cref="Tell" />, and only those. A source that must not wait
+///     (one consume loop reading several partitions) uses <see cref="TryTell" />. Everyone waits only when
+///     every worker is full.
 ///   </para>
 ///   <para>
 ///     The dispatcher owns the host: <see cref="Start" />, <see cref="TryComplete" /> and
@@ -41,6 +49,7 @@ public sealed class ActorDispatcher<TKey, TMsg, TState, TActor> : IDisposable
 	where TActor : struct, IActor<TKey, TMsg, TState> {
 	private readonly BalancedActorHost<TKey, TMsg, TState, TActor> _host;
 	private readonly MpWorker<ActorMessage<TKey, TMsg>, DispatchHandler> _inbox;
+	private readonly ParkingLot<TMsg> _parked;
 	private readonly TaskCompletionSource _completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
 	private CancellationTokenSource? _stop; // null: not started; s_disposed: disposed
 	// Never cancelled or disposed: marks a disposed dispatcher, so a Start after Dispose fails its CAS.
@@ -54,8 +63,12 @@ public sealed class ActorDispatcher<TKey, TMsg, TState, TActor> : IDisposable
 	public ActorDispatcher(BalancedActorHost<TKey, TMsg, TState, TActor> host, int capacity) {
 		_host = host;
 		var ring = Math.Max(capacity, 2);
-		_inbox = new(new(host), ring, "actor-dispatcher", releaseEvery: ring / 2);
+		_parked = host.EnableParking(RequestPump);
+		_inbox = new(new(host, _parked), ring, "actor-dispatcher", releaseEvery: ring / 2);
 	}
+
+	// A full worker has room again, or a stall check is due: the dispatcher sees to it at its next run end.
+	private void RequestPump() => _inbox.RequestBatchEnd();
 
 	/// <summary>The host behind the dispatcher (for its read-only counters).</summary>
 	public BalancedActorHost<TKey, TMsg, TState, TActor> Host => _host;
@@ -86,40 +99,75 @@ public sealed class ActorDispatcher<TKey, TMsg, TState, TActor> : IDisposable
 			else
 				completion.TrySetResult();
 		}, (_completion, ct), CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
-		_host.Start(token);
+		_host.StartPosting(token);
 		_inbox.Start(token);
 	}
 
-	/// <summary>Send <paramref name="msg" /> to actor <paramref name="key" />. Any thread. Blocks while the dispatcher is full.</summary>
+	/// <summary>
+	///   Send <paramref name="msg" /> to actor <paramref name="key" />. Any thread. Blocks while that actor is
+	///   congested or the dispatcher is full. False once completed or disposed.
+	/// </summary>
 	[MethodImpl(MethodImplOptions.AggressiveInlining)]
-	public bool Tell(TKey key, TMsg msg) => _inbox.Dispatch(new(key, msg));
+	public bool Tell(TKey key, TMsg msg) => Dispatch(new(key, msg));
+
+	/// <summary>
+	///   <see cref="Tell" /> that never waits. False if the actor is congested or the dispatcher is full, and
+	///   once completed or disposed. To keep the order of one actor's messages, a source holds back the later
+	///   ones for that actor (e.g. pauses its partition) until the refused one is accepted.
+	/// </summary>
+	public bool TryTell(TKey key, TMsg msg) =>
+		(_parked.Quiet || !_parked.IsCongested(key.GetHashCode())) && _inbox.TryDispatch(new(key, msg));
+
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
+	private bool Dispatch(in ActorMessage<TKey, TMsg> message) {
+		if (!_parked.Quiet) _parked.WaitWhileCongested(message.Key.GetHashCode());
+		return _inbox.Dispatch(message);
+	}
 
 	/// <summary>
 	///   Send <paramref name="messages" /> in order, as one run per dispatcher-ring capacity. Any thread.
+	///   Blocks like <see cref="Tell" />: at a congested actor's message, the ones before it are sent first.
 	///   False once completed or disposed (runs already claimed are still delivered).
 	/// </summary>
-	public bool TellBatch(ReadOnlySpan<ActorMessage<TKey, TMsg>> messages) => _inbox.DispatchBatch(messages);
+	public bool TellBatch(ReadOnlySpan<ActorMessage<TKey, TMsg>> messages) {
+		if (_parked.Quiet) return _inbox.DispatchBatch(messages);
+		var sent = 0;
+		for (var i = 0; i < messages.Length; i++) {
+			var hash = messages[i].Key.GetHashCode();
+			if (!_parked.IsCongested(hash)) continue;
+			if (!_inbox.DispatchBatch(messages[sent..i])) return false;
+			sent = i;
+			_parked.WaitWhileCongested(hash);
+		}
+
+		return _inbox.DispatchBatch(messages[sent..]);
+	}
 
 	/// <summary>Bring actor <paramref name="key" /> into memory, in order with this producer's messages.</summary>
-	public bool Load(TKey key) => _inbox.Dispatch(new(key, EnvelopeKind.Load, default!));
+	public bool Load(TKey key) => Dispatch(new(key, EnvelopeKind.Load, default!));
 
 	/// <summary>Have actor <paramref name="key" /> persist its state, in order with this producer's messages.</summary>
-	public bool Save(TKey key) => _inbox.Dispatch(new(key, EnvelopeKind.Save, default!));
+	public bool Save(TKey key) => Dispatch(new(key, EnvelopeKind.Save, default!));
 
 	/// <summary>Unload actor <paramref name="key" /> (see <see cref="BalancedActorHost{TKey, TMsg, TState, TActor}.Unload" />).</summary>
-	public bool Unload(TKey key) => _inbox.Dispatch(new(key, EnvelopeKind.Unload, default!));
+	public bool Unload(TKey key) => Dispatch(new(key, EnvelopeKind.Unload, default!));
 
 	/// <summary>
 	///   No more messages. Any thread, concurrent sends included: each is delivered or returns false. The
 	///   dispatcher drains, then completes the host (workers drain, resident actors unload).
 	/// </summary>
-	public bool TryComplete() => _inbox.TryComplete();
+	public bool TryComplete() {
+		if (!_inbox.TryComplete()) return false;
+		_parked.Close(); // producers waiting on a congested actor get false now, not once it recovers
+		return true;
+	}
 
 	/// <summary>Hard stop: queued messages and in-memory state are dropped without <c>Unload</c>.</summary>
 	public void Dispose() {
 		var stop = Interlocked.Exchange(ref _stop, s_disposed);
 		if (stop == s_disposed) return;
 		stop?.Cancel();
+		_parked.Close();
 		_inbox.Dispose();
 		_host.Dispose();
 		stop?.Dispose();
@@ -128,35 +176,27 @@ public sealed class ActorDispatcher<TKey, TMsg, TState, TActor> : IDisposable
 	// Runs on the dispatcher thread, the host's only sender.
 	private readonly struct DispatchHandler : IWorkerHandler<ActorMessage<TKey, TMsg>> {
 		private readonly BalancedActorHost<TKey, TMsg, TState, TActor> _host;
+		private readonly ParkingLot<TMsg> _parked;
 
-		public DispatchHandler(BalancedActorHost<TKey, TMsg, TState, TActor> host) => _host = host;
-
-		public void Handle(ActorMessage<TKey, TMsg> item) {
-			switch (item.Kind) {
-				case EnvelopeKind.Message:
-					_host.TellDeferred(item.Key, item.Msg);
-					break;
-				case EnvelopeKind.Load:
-					_host.Load(item.Key);
-					break;
-				case EnvelopeKind.Save:
-					_host.Save(item.Key);
-					break;
-				default:
-					_host.Unload(item.Key);
-					break;
-			}
+		public DispatchHandler(BalancedActorHost<TKey, TMsg, TState, TActor> host, ParkingLot<TMsg> parked) {
+			_host = host;
+			_parked = parked;
 		}
 
-		// End of run: publish what this run staged before the dispatcher waits.
-		public void OnBatchEnd() => _host.Flush();
+		public void Handle(ActorMessage<TKey, TMsg> item) => _host.Post(item.Key, item.Kind, in item.Msg);
+
+		// End of run, or a worker has room again: move parked messages, then publish everything staged before
+		// the dispatcher waits.
+		public void OnBatchEnd() => _host.FlushPosted();
 
 		public void OnError(Exception error) { }
 
 		// Drained after TryComplete: complete the host from its sender thread. A hard stop (cancel, Dispose)
 		// leaves the host to its own token or Dispose.
 		public void OnCompleted(Exception? error) {
-			if (error is null) _host.TryComplete();
+			_parked.Close(); // a cancelled token stops the dispatcher without TryComplete or Dispose
+			if (error is null && _host.DrainParked()) _host.TryComplete();
+			_host.StopChecks();
 		}
 	}
 }

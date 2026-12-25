@@ -8,7 +8,8 @@ internal enum EnvelopeKind : byte {
 	Message,
 	Load,
 	Save,
-	Unload
+	Unload,
+	Moved // nothing to do: the message that was here went to another worker (BalancedActorHost.Rescue)
 }
 
 /// <summary>

@@ -62,7 +62,7 @@ public interface IActor<TKey, TMsg, TState> {
 	///   <paramref name="pending" /> sent first: last-wins (<c>pending = next</c>), a sum, or any combine
 	///   for which receiving the result equals receiving both in order. Return false to keep them apart:
 	///   <paramref name="pending" /> is then received first, and <paramref name="next" /> becomes the
-	///   pending message. Runs on the worker; if it throws, the error goes to <see cref="OnError" /> and
+	///   pending message. Runs on the worker, or on the dispatcher's thread for messages that wait for a full worker; if it throws on the worker, the error goes to <see cref="OnError" /> and
 	///   the two are received separately.
 	/// </summary>
 	static virtual bool TryMerge(TKey key, ref TMsg pending, in TMsg next) => false;

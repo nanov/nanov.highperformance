@@ -15,6 +15,11 @@ public static class Program {
       return 0;
     }
 
+    if (args is ["--dispatcher", ..]) {
+      DispatcherProbe.Run(args[1..]);
+      return 0;
+    }
+
     var summaries = BenchmarkSwitcher.FromAssembly(typeof(Program).Assembly).Run(args).ToArray();
 
     // BenchmarkDotNet reports a benchmark that threw as NA and returns normally; fail the process, so CI

@@ -96,6 +96,14 @@ capacity/2 (see `memory.md`). Slots are still copied out / cleared per item (`Tr
 - The keyed workers still use the per-item `TryTakeAndAdvance`/`AdvanceHead` path — don't move
   them to the batched API without revisiting their cell-state protocol.
 
+### Recall (`BeginRecall` / `EndRecall`, actor hosts only)
+
+The producer can stop the consumer from taking slots and rewrite the untaken ones. `TryTake` stores
+`Taking`, then reads `_halt`, with **no fence**: the producer pays for both sides with
+`Interlocked.MemoryBarrierProcessWide()` (about 0.2 ms on macOS). Keep that order in `TryTake`, and keep
+the process-wide barrier: an ordinary fence on the producer is not enough. Copy workers only. Regression
+net: `Recalled_Slots_Are_Never_Taken_Before_The_Rewrite`.
+
 Regression net: `BatchedReleaseTests` (+ `SignalingStressTests` for the park churn).
 
 ## Architecture (don't regress these)
@@ -293,6 +301,8 @@ doc. Things to not get wrong:
   The consumer takes the gate only when that space exists, not per release step.
 - **Lost claim CAS → `SpinWait(32)` backoff.** Only contended claims pay it (4 producers, single
   dispatch: about 110 → 22–26 ns).
+- **`RequestBatchEnd`** sets its flag, then Sets the event unconditionally, like shutdown. The wait loop
+  reads the flag after every Reset and returns an empty claim (`end == head`), which `RunLoop` must accept.
 - Regression net: `MpWorkerTests` (contract fixture + multi-producer order, laps, wrap, close races,
   parked producers with different needs, park churn).
 

@@ -176,12 +176,34 @@ message per 80 ns, so extra producers help while their own per-message work cost
 ### 5.5 Other sources
 
 Direct (gRPC/HTTP) and query input aren't built yet. Request threads can call `ActorDispatcher.Tell`
-directly; it blocks while the dispatcher's ring is full. The rules from the earlier draft still hold as goals: a stream adapter stops reading the
+directly; it blocks while that actor is congested or the dispatcher's ring is full (section 5.6). The rules from the earlier draft still hold as goals: a stream adapter stops reading the
 next request, so HTTP/2 flow control pushes back; reads get their own budget so they can't starve
 commands. Two query modes remain candidates:
 
 - **Linearizable:** the query goes through the actor's mailbox, in order with commands.
 - **Snapshot:** served off-loop from a read view the actor publishes, stale by at most one publish.
+
+### 5.6 A stuck worker
+
+An actor can hold its worker for a long time (a slow hook, a hot actor). `ActorDispatcher` never waits for
+one worker, so the rest of the host goes on:
+
+- **Parking.** A message for an actor on a full worker is parked in a queue behind that worker's ring. It
+  counts as sent, so order, idleness and placement work as if the ring were longer. Merging actors fold
+  parked messages into one.
+- **Back-pressure per actor.** Each actor has a budget of 64 parked messages, which shrinks as the total
+  grows. At the budget, `Tell` blocks the threads that send to that actor, and only those (actors share
+  1,024 counters by hash, so another actor is occasionally held back too). `TryTell` returns false instead,
+  for a consume loop that must go on with its other partitions.
+- **Rescue.** Every 5 ms while work is unfinished, the dispatcher looks for workers that finished nothing.
+  New actors avoid them, and messages queued behind the stuck one move to other workers, in order. Only
+  the actor being handled stays. Merging actors are not rescued yet: those queued behind a stuck actor
+  wait for it, folded.
+- **Saturation.** When every worker is full, everyone waits. That is ordinary back-pressure.
+
+Not built, but kept possible: adding and removing workers at run time (state lives in the shared store,
+so retiring a worker means placing nothing new on it and waiting for its backlog), and pooling message
+objects (parking and rescue move references and never copy a message; folding would need a release hook).
 
 ## 6. Actor runtime
 
@@ -353,6 +375,7 @@ Library rules, not adapter advice:
 | M3 | `BalancedActorHost`: load-balanced placement, shared slot store, slot reuse | done |
 | M4 | Multi-producer host: `ActorDispatcher` (an `MpWorker` in front of `BalancedActorHost`) | done |
 | M4b | Merging: an actor opts in (`Merges`, `TryMerge`); each balanced worker folds an actor's messages within a run | done |
+| M4c | `ActorDispatcher` never waits for one worker: parking, per-actor back-pressure, `TryTell`, rescue (section 5.6) | done |
 | M5 | Kafka adapter: the consume loop of section 5.1, offsets, rebalance callbacks | — |
 | M6 | Shards: assign/revoke, shard → worker table, resizing | — |
 | M7 | Pod governor: memory budget, eviction policy | — |

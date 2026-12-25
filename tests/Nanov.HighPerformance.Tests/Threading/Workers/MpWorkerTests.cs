@@ -49,6 +49,62 @@ public class MpWorkerTests {
 		AssertPerProducerOrder(w.Processed, producers, perProducer);
 	}
 
+	private sealed class BatchEnds {
+		public int Count;
+		public int Items;
+		public readonly ManualResetEventSlim Gate = new(true);
+	}
+
+	private readonly struct BatchEndHandler : IWorkerHandler<int> {
+		private readonly BatchEnds _ends;
+		public BatchEndHandler(BatchEnds ends) => _ends = ends;
+		public void Handle(int item) {
+			_ends.Gate.Wait();
+			Interlocked.Increment(ref _ends.Items);
+		}
+
+		public void OnBatchEnd() => Interlocked.Increment(ref _ends.Count);
+		public void OnError(Exception error) { }
+		public void OnCompleted(Exception? error) { }
+	}
+
+	// Each request must be answered by a batch end that starts after it, whether the worker is spinning,
+	// on its way to the kernel wait, or in it.
+	[Test]
+	public void RequestBatchEnd_Always_Gets_A_Later_Batch_End() {
+		var ends = new BatchEnds();
+		using var w = new MpWorker<int, BatchEndHandler>(new(ends), 16);
+		w.Start();
+		for (var i = 0; i < 20_000; i++) {
+			var before = Volatile.Read(ref ends.Count);
+			w.RequestBatchEnd();
+			WorkerTestUtil.AwaitProgressSpinning(() => Volatile.Read(ref ends.Count), before + 1);
+			if (i % 100 == 0) Thread.Sleep(1);
+			else Thread.SpinWait(i % 64 * 40);
+		}
+
+		Assert.That(ends.Items, Is.Zero);
+		Assert.That(w.Dispatch(1), Is.True);
+		w.TryComplete();
+		Assert.That(w.Completion.Wait(5_000), Is.True);
+		Assert.That(ends.Items, Is.EqualTo(1));
+	}
+
+	[Test]
+	public void TryDispatch_Refuses_On_A_Full_Ring_And_After_Completion() {
+		var ends = new BatchEnds();
+		using var w = new MpWorker<int, BatchEndHandler>(new(ends), 4);
+		for (var i = 0; i < 4; i++) Assert.That(w.TryDispatch(i), Is.True);
+		Assert.That(w.TryDispatch(4), Is.False, "full");
+		w.Start();
+		WorkerTestUtil.AwaitProgress(() => Volatile.Read(ref ends.Items), 4);
+		Assert.That(SpinWait.SpinUntil(() => w.TryDispatch(4), 5_000), Is.True);
+		w.TryComplete();
+		Assert.That(w.TryDispatch(5), Is.False, "completed");
+		Assert.That(w.Completion.Wait(5_000), Is.True);
+		Assert.That(ends.Items, Is.EqualTo(5));
+	}
+
 	[Test]
 	public void Batch_Is_Contiguous() {
 		using var w = new Rec(16);
