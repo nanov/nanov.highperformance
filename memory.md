@@ -17,15 +17,21 @@ senders to the stuck actor. How it works: `docs/actors/DESIGN.md` section 5.6.
   needs no API change and also covers sources that send to everything (HTTP).
 - **Parking alone wasn't enough.** Actors that were merely queued behind the stuck one stayed pinned to
   it, their budgets filled, and everyone blocked within a second (119 trapped keys, ring 128). Hence the
-  rescue: `SpRingCore.BeginRecall` stops the consumer, the sender moves its untaken messages.
+  rescue: the dispatcher takes back what a stuck worker holds and moves it, actor by actor.
+- **The worker can only be frozen inside an actor's code** (`BalancedWorker.TryBeginTakeBack`). It checks a
+  flag when it comes out; the dispatcher pays the fences for both with a process-wide barrier. The first
+  version stopped the ring's consumer per slot instead: it cost a check in `SpRingCore.TryTake` and could
+  not reach messages held back for merging.
+- **Memory is a hard limit, not a side effect of the budgets** (`MaxQueued`, asked for by the user). The
+  dispatcher itself refuses to park beyond `maxParked`. How large a merged message gets is the actor
+  author's responsibility (user, 2026-12-25): a `TryMerge` that appends to a list still grows without limit.
 - **Rescue by time, never by progress.** The first version called a worker stuck once the others had
   finished 256 messages (~5 µs). It fired on busy workers and made the normal case 10–30× slower, since
   each recall interrupts every core (~0.2 ms). It also never fired once traffic stopped. Now a 5 ms
   one-shot timer, armed only while work is unfinished.
-- Measured (M4 Pro, machine at load 15–45, old and new alternated): normal case no slower than before
-  (~20–50 ns/msg either way), latency medians equal. One actor stuck for 2 s: before, both sources stopped
-  within 0–0.7 s; now 500k/s and 5k/s run at full rate, the second source's p99 0.3–3 ms. Quiet-machine
-  and Linux/x64 numbers still to do.
+- Measured (M4 Pro, load 10–14, old and new alternated): normal case 26–46 ns/msg, old 22–73; latency
+  medians equal (0.7–1.1 µs). One actor stuck for 2 s: before, both sources stopped within 0.7 s; now 500k/s
+  and 5k/s run at full rate, the second source's p99 4–190 µs. Linux/x64 numbers still to do.
 - **Untested:** the signal in `BalancedWorker.OnBatchEnd`. Removing it fails no test (the losing window is
   a few ns); it is there on the ordering argument in its comment.
 

@@ -96,14 +96,6 @@ capacity/2 (see `memory.md`). Slots are still copied out / cleared per item (`Tr
 - The keyed workers still use the per-item `TryTakeAndAdvance`/`AdvanceHead` path — don't move
   them to the batched API without revisiting their cell-state protocol.
 
-### Recall (`BeginRecall` / `EndRecall`, actor hosts only)
-
-The producer can stop the consumer from taking slots and rewrite the untaken ones. `TryTake` stores
-`Taking`, then reads `_halt`, with **no fence**: the producer pays for both sides with
-`Interlocked.MemoryBarrierProcessWide()` (about 0.2 ms on macOS). Keep that order in `TryTake`, and keep
-the process-wide barrier: an ordinary fence on the producer is not enough. Copy workers only. Regression
-net: `Recalled_Slots_Are_Never_Taken_Before_The_Rewrite`.
-
 Regression net: `BatchedReleaseTests` (+ `SignalingStressTests` for the park churn).
 
 ## Architecture (don't regress these)

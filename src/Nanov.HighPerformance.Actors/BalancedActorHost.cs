@@ -247,14 +247,22 @@ public sealed class BalancedActorHost<TKey, TMsg, TState, TActor> : IDisposable
 	///   producers depend on. <paramref name="wake" /> makes the caller run <see cref="FlushPosted" /> soon; it is
 	///   called from other threads, when a full worker that has parked messages gets room and for stall checks.
 	/// </summary>
-	internal ParkingLot<TMsg> EnableParking(Action wake) {
+	internal ParkingLot<TMsg> EnableParking(Action wake, int maxParked) {
+		MaxParked = maxParked;
 		_shared.OnRoom = wake;
 		_checkTimer = new(_ => {
 			Volatile.Write(ref _checkDue, 1);
 			wake();
 		}, null, Timeout.Infinite, Timeout.Infinite);
-		return _parked = new(_workers.Length, Math.Max(256, _workers[0].Capacity), TActor.Merges);
+		return _parked = new(_workers.Length, maxParked, TActor.Merges);
 	}
+
+	/// <summary>The most messages that may be parked, for all workers together.</summary>
+	internal int MaxParked { get; private set; }
+
+	/// <summary>The most messages the workers can hold: their rings, and those held back for merging.</summary>
+	internal int MaxInWorkers =>
+		_workers.Length * (_workers[0].Capacity + (TActor.Merges ? BalancedWorker<TKey, TMsg, TState, TActor>.MergeWindow : 0));
 
 	/// <summary>Start for a dispatcher: <paramref name="stop" /> also ends its waits for room.</summary>
 	internal void StartPosting(CancellationToken stop) {
@@ -315,8 +323,12 @@ public sealed class BalancedActorHost<TKey, TMsg, TState, TActor> : IDisposable
 			var other = LeastLoadedWithRoom();
 			if (other >= 0) {
 				if (idle) return Stage(ref route, other, in envelope);
-				Park(key, ref route, w, in envelope);
-				return true;
+				if (TryPark(key, ref route, w, in envelope)) return true;
+				// At the limit. Producers are held back long before, so this takes many stuck actors at once, or a
+				// flood of new keys. Bounded memory comes first: everyone waits until a parked message leaves.
+				if (!WaitForRoom(parkedOnly: true)) return false;
+				PumpParked();
+				continue;
 			}
 
 			// Saturated: every healthy worker's ring is full, so waiting holds up nobody who could be served.
@@ -326,50 +338,62 @@ public sealed class BalancedActorHost<TKey, TMsg, TState, TActor> : IDisposable
 		}
 	}
 
-	// Worker w is stuck in one message. Messages for other actors that it has not taken yet would wait for
-	// it, and pin those actors to it: move them, and what is parked for the same actors, to other workers.
-	//
-	// Safe because w can't take anything during the recall, and Running says what it is on: position p.
-	// Everything before p is finished, so an actor other than p's has nothing in flight on w except what
-	// this loop moves, and it moves all of it, in order (ring first, then parked). A slot it empties keeps
-	// its place in the ring as a Moved envelope, so positions, counts and slot release are untouched. If
-	// Running and the recall disagree, w is between two messages: it isn't stuck, leave it.
+	// Worker w is stuck in one actor. The messages it holds for other actors would wait for it, and pin those
+	// actors to it: move them to other workers. Order per actor holds because ALL of an actor's messages on w
+	// move, oldest first (held back for merging, then in the ring, then parked), to one worker, and they are
+	// staged there before anything sent later. An emptied ring slot keeps its place as a Moved envelope, so
+	// positions, counts and slot release are untouched. Two actors stay: the one w is in, and the one whose
+	// envelope w is handling.
 	[MethodImpl(MethodImplOptions.NoInlining)]
 	private void Rescue(int w) {
 		if (LeastLoaded(except: w) < 0) return;
-
-		var ring = _workers[w].Core;
-		ring.BeginRecall(out var from, out var to);
+		_workers[w].Flush();
+		var side = _sides[w];
+		if (!side.TryBeginTakeBack()) return;
 		try {
-			var (position, stuck) = _sides[w].Running;
-			if (position != from) return;
-			Finished(w, position - 1);
+			var parked = _parked!.CountOf(w);
+			var taken = side.Taken;
+			var tail = _sent[w] - parked; // positions up to here are in the ring or taken from it
+			// What moves may have to be parked elsewhere: only within the limit.
+			if (_parked.Total + (tail - taken) + side.HeldCount > MaxParked) return;
+
+			var stuck = side.Stuck;
+			var current = side.Current;
+			// Everything taken is finished or moves now, except the stuck actor's messages: a merging worker may
+			// be delivering one from long ago. Keep that actor pinned until the current position is done.
+			ref var stuckRoute = ref RouteOf(stuck, out _);
+			if (taken - stuckRoute.End > 0) stuckRoute.End = taken;
+			Finished(w, taken - 1);
 			_movedAt[w] = _doneAtCheck[w] = _knownDone[w]; // news to the sender, not a move: w stays stalled
-			for (var i = from; i != to; i++) {
-				ref var envelope = ref ring.GetSlotRef(i);
-				if (envelope.Slot == stuck || envelope.Kind == EnvelopeKind.Moved) continue;
+
+			for (var k = 0; k < side.HeldCount; k++)
+				if (side.TryTakeHeld(k, out var held)) Move(w, in held);
+
+			var ring = _workers[w].Core;
+			for (var i = taken; i != tail; i++) {
+				ref var envelope = ref ring.GetSlotRef(i); // position i + 1
+				if (envelope.Slot == stuck || envelope.Slot == current || envelope.Kind == EnvelopeKind.Moved) continue;
 				Move(w, in envelope);
 				envelope = new(stuck, EnvelopeKind.Moved, default!);
 			}
 
 			// Parked messages have the positions after the ring's: hand out new ones to those that stay.
-			var parked = _parked!.CountOf(w);
 			_sent[w] -= parked;
 			_totalSent -= parked;
 			for (; parked > 0; parked--) {
 				var envelope = _parked.Unpark(w);
-				if (envelope.Slot != stuck) {
+				if (envelope.Slot != stuck && envelope.Slot != current) {
 					Move(w, in envelope);
 					continue;
 				}
 
-				ref var route = ref RouteOf(stuck, out var hash);
+				ref var route = ref RouteOf(envelope.Slot, out var hash);
 				_parked.Park(w, in envelope, hash);
 				Sent(ref route, w);
 			}
 		}
 		finally {
-			ring.EndRecall();
+			side.EndTakeBack();
 		}
 
 		_parked.Released();
@@ -414,15 +438,17 @@ public sealed class BalancedActorHost<TKey, TMsg, TState, TActor> : IDisposable
 
 	private bool AnyHealthy() => LeastLoaded(except: -1) >= 0;
 
-	private void Park(TKey key, ref Route route, int w, in SlotEnvelope<TMsg> envelope) {
+	private bool TryPark(TKey key, ref Route route, int w, in SlotEnvelope<TMsg> envelope) {
 		if (TActor.Merges && envelope.Kind == EnvelopeKind.Message) {
 			ref var pending = ref _parked!.Foldable(envelope.Slot);
-			if (!Unsafe.IsNullRef(ref pending) && TryFold(key, ref pending, in envelope.Msg)) return;
+			if (!Unsafe.IsNullRef(ref pending) && TryFold(key, ref pending, in envelope.Msg)) return true;
 		}
 
+		if (_parked!.Total >= MaxParked) return false;
 		_parked!.Park(w, in envelope, key.GetHashCode());
 		Sent(ref route, w);
 		if (AwaitRoom(w)) PumpParked();
+		return true;
 	}
 
 	private static bool TryFold(TKey key, ref TMsg pending, in TMsg next) {
@@ -538,7 +564,6 @@ public sealed class BalancedActorHost<TKey, TMsg, TState, TActor> : IDisposable
 			_doneAtCheck[w] = _knownDone[w];
 		}
 
-		if (TActor.Merges) return;
 		for (var w = 0; w < _workers.Length; w++) {
 			if (_checksToSkip[w] < 0 && !RescueAlways) continue;
 			if (_checksToSkip[w] > 0 && !RescueAlways) {

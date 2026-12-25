@@ -14,10 +14,9 @@ using System.Runtime.CompilerServices;
 ///     nobody writes.
 ///   </para>
 ///   <para>
-///     BOUND. The budget shrinks as the total grows: halved for every <c>softLimit</c> parked messages,
-///     never below one. At one, only keys with nothing parked still pass. So the total is at most about
-///     <c>softLimit * log2(KeyBudget)</c>, plus one per bucket, plus what producers had already sent when
-///     the budget was reached (the dispatcher's inbox, and one message per waiting thread).
+///     BOUND. The host parks at most <c>maxParked</c> messages. The budget keeps the total well below that:
+///     it is halved for every eighth of the limit, never below one. At one, only keys with nothing parked
+///     still pass.
 ///   </para>
 ///   <para>
 ///     THREADS. The dispatcher thread parks and unparks. Producers read the budget and the counts, and
@@ -46,7 +45,7 @@ internal sealed class ParkingLot<TMsg> {
 
 	// Dispatcher only.
 	private readonly Queue[] _queues;
-	private readonly int _softLimit;
+	private readonly int _step; // parked messages per halving of the budget
 	private readonly Dictionary<int, int>? _foldable; // merging actors: slot → its parked message's node
 	private Node[] _nodes = []; // grows on the first stalls, then is reused
 	private int _free; // index + 1
@@ -60,9 +59,9 @@ internal sealed class ParkingLot<TMsg> {
 	private volatile bool _closed;
 	private PaddedCursor _budget;
 
-	public ParkingLot(int workers, int softLimit, bool merges) {
+	public ParkingLot(int workers, int maxParked, bool merges) {
 		_queues = new Queue[workers];
-		_softLimit = Math.Max(1, softLimit);
+		_step = Math.Max(1, maxParked / 8);
 		_foldable = merges ? new() : null;
 		_budget.Value = Open;
 	}
@@ -143,7 +142,7 @@ internal sealed class ParkingLot<TMsg> {
 	}
 
 	private void SetBudget() {
-		var budget = _total == 0 ? Open : Math.Max(1, KeyBudget >> Math.Min(_total / _softLimit, 30));
+		var budget = _total == 0 ? Open : Math.Max(1, KeyBudget >> Math.Min(_total / _step, 30));
 		if (budget != _budget.Value) Volatile.Write(ref _budget.Value, budget);
 	}
 

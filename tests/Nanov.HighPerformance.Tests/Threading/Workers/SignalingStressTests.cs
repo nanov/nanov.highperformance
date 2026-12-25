@@ -59,62 +59,6 @@ public class SignalingStressTests {
 		public ValueTask OnCompletedAsync(Exception? error) => default;
 	}
 
-	private sealed class Taken {
-		public readonly int[] Items;
-		public int Count;
-		public Taken(int n) => Items = new int[n];
-	}
-
-	private readonly struct TakenHandler : IWorkerHandler<int> {
-		private readonly Taken _taken;
-		public TakenHandler(Taken taken) => _taken = taken;
-		public void Handle(int item) {
-			_taken.Items[_taken.Count] = item;
-			Volatile.Write(ref _taken.Count, _taken.Count + 1);
-		}
-
-		public void OnBatchEnd() { }
-		public void OnError(Exception error) { }
-		public void OnCompleted(Exception? error) { }
-	}
-
-	// The producer rewrites every slot the recall says is not taken: the consumer must see exactly those
-	// rewritten. A slot taken in spite of the recall shows up with its old value.
-	[Test]
-	public void Recalled_Slots_Are_Never_Taken_Before_The_Rewrite() {
-		const int rounds = 5_000, perRound = 24;
-		var taken = new Taken(rounds * perRound);
-		var expected = new int[rounds * perRound];
-		using var worker = new SpWorker<int, TakenHandler>(new(taken), 64);
-		worker.Start();
-		var sent = 0;
-		var midRun = 0; // recalls that left some of the round taken and some not
-		for (var r = 0; r < rounds; r++) {
-			for (var i = 0; i < perRound; i++) {
-				expected[sent] = sent * 2;
-				Assert.That(worker.DispatchDeferred(sent++ * 2), Is.True);
-			}
-
-			worker.Flush();
-			Thread.SpinWait(r % 16);
-			worker.Core.BeginRecall(out var from, out var to);
-			Assert.That(to, Is.EqualTo(sent));
-			for (var i = from; i != to; i++) {
-				expected[i] |= 1;
-				worker.Core.GetSlotRef(i) |= 1;
-			}
-
-			if (to - from is > 0 and < perRound) midRun++;
-
-			worker.Core.EndRecall();
-		}
-
-		worker.TryComplete();
-		WorkerTestUtil.AwaitCompletionOrStall(worker.Completion, () => Volatile.Read(ref taken.Count), sent);
-		Assert.That(taken.Items.AsSpan().SequenceEqual(expected), Is.True);
-		Assert.That(midRun, Is.GreaterThan(20), "recalls must land mid-run to test anything");
-	}
-
 	[TestCase(1, ProducerRelease.Eager)]
 	[TestCase(2, ProducerRelease.Eager)]
 	[TestCase(1, ProducerRelease.Batched)]

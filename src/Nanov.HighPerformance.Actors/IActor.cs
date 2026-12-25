@@ -62,8 +62,12 @@ public interface IActor<TKey, TMsg, TState> {
 	///   <paramref name="pending" /> sent first: last-wins (<c>pending = next</c>), a sum, or any combine
 	///   for which receiving the result equals receiving both in order. Return false to keep them apart:
 	///   <paramref name="pending" /> is then received first, and <paramref name="next" /> becomes the
-	///   pending message. Runs on the worker, or on the dispatcher's thread for messages that wait for a full worker; if it throws on the worker, the error goes to <see cref="OnError" /> and
-	///   the two are received separately.
+	///   pending message. If it throws, they are kept apart too, and the error goes to <see cref="OnError" />.
+	///   <para>
+	///     Runs on the worker, or on the dispatcher's thread for messages that wait for a full worker (an
+	///     error there is not reported). While an actor is stuck, any number of messages may fold into one and
+	///     its producers don't wait, so keep the result bounded: appending to a list here grows without limit.
+	///   </para>
 	/// </summary>
 	static virtual bool TryMerge(TKey key, ref TMsg pending, in TMsg next) => false;
 }

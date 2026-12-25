@@ -100,11 +100,6 @@ internal struct PaddedCursor {
 	[FieldOffset(128)] public int Value;
 }
 
-[StructLayout(LayoutKind.Explicit, Size = 256)]
-internal struct PaddedPosition {
-	[FieldOffset(128)] public long Value;
-}
-
 /// <summary>
 ///   One worker's side of the balanced host: its own copy of the actor (a mutable struct), the shared slot
 ///   store, and the DONE cursor — how many envelopes this worker has finished. The sender compares it with
@@ -115,7 +110,7 @@ internal struct PaddedPosition {
 internal sealed class BalancedWorker<TKey, TMsg, TState, TActor>
 	where TActor : struct, IActor<TKey, TMsg, TState> {
 	private const int PublishEvery = 32;
-	private const int MergeWindow = 64; // merging actors: held-back messages (distinct actors) per worker
+	internal const int MergeWindow = 64; // merging actors: held-back messages (distinct actors) per worker
 
 	// Merging actors only (TActor.Merges): the held-back messages, in first-seen order. A slot of -1 marks
 	// an entry already delivered early (by a command for its actor).
@@ -130,7 +125,10 @@ internal sealed class BalancedWorker<TKey, TMsg, TState, TActor>
 	private int _handled;
 	private int _published;
 	private PaddedCursor _done;
-	private PaddedPosition _running;
+	private int _taken;
+	private int _current = -1;
+	private PaddedCursor _inActor; // slot + 1 while in that actor's code (TryBeginTakeBack)
+	private PaddedCursor _halt; // written by the sender
 
 	public BalancedWorker(TActor actor, SlotStore<TKey, TState> store, BalancedShared shared, int index) {
 		_actor = actor;
@@ -139,16 +137,73 @@ internal sealed class BalancedWorker<TKey, TMsg, TState, TActor>
 		_shared = shared;
 	}
 
+	// --- taking messages back from a stuck worker (the sender's thread) ---------------------------------
+	//
+	// The worker owns its window, its counters and the ring slots it hasn't taken. While it is inside an
+	// actor's code it touches none of them, so the sender may, provided the worker can't come back unnoticed:
+	// - the worker leaves the actor's code by clearing _inActor, then reads _halt, and waits while it is up;
+	// - the sender raises _halt, then reads _inActor. Set: the worker is still inside, or will wait on its way
+	//   out. Clear: it is running the library's code, so it isn't stuck, and nothing may be touched.
+	// Both sides store, then load the other's flag, which needs a fence on each. The worker's would be paid per
+	// message, so the sender pays for both with a process-wide barrier.
+
 	/// <summary>
-	///   The envelope this worker is handling, or handled last: its position (1-based, like the sent and
-	///   done counts) and its slot. Everything before that position is finished, and its state writes are
-	///   visible to whoever reads this. Not for merging actors, which hold messages back.
+	///   Freeze the worker if it is inside an actor's code. True: everything it holds, except that actor's
+	///   and <see cref="Current" />'s messages, may be taken until <see cref="EndTakeBack" />.
 	/// </summary>
-	public (int Position, int Slot) Running {
-		get {
-			var word = Volatile.Read(ref _running.Value);
-			return ((int)(word >> 32), (int)word);
+	public bool TryBeginTakeBack() {
+		Volatile.Write(ref _halt.Value, 1);
+		Interlocked.MemoryBarrierProcessWide();
+		if (Volatile.Read(ref _inActor.Value) != 0) return true;
+		EndTakeBack();
+		return false;
+	}
+
+	public void EndTakeBack() => Volatile.Write(ref _halt.Value, 0);
+
+	/// <summary>Frozen only: envelopes taken from the ring so far, the current one included.</summary>
+	public int Taken => _taken;
+
+	/// <summary>Frozen only: the slot whose actor the worker is in.</summary>
+	public int Stuck => _inActor.Value - 1;
+
+	/// <summary>
+	///   Frozen only: the slot of the envelope being handled, -1 between envelopes. It differs from
+	///   <see cref="Stuck" /> when a merging worker empties its window to make place for it.
+	/// </summary>
+	public int Current => _current;
+
+	/// <summary>Frozen only: held-back messages, delivered ones included (<see cref="TryTakeHeld" />).</summary>
+	public int HeldCount => _pendingCount;
+
+	/// <summary>Frozen only: take over held-back message <paramref name="k" />, unless it must stay.</summary>
+	public bool TryTakeHeld(int k, out SlotEnvelope<TMsg> envelope) {
+		var slot = _pendingSlots[k];
+		if (slot < 0 || slot == Stuck || slot == _current) {
+			envelope = default;
+			return false;
 		}
+
+		envelope = new(slot, EnvelopeKind.Message, _pendingMsgs[k]);
+		_pendingSlots[k] = -1;
+		_pendingMsgs[k] = default!;
+		_store.ChunkOf(slot).Pending[slot & SlotStore<TKey, TState>.ChunkMask] = 0;
+		return true;
+	}
+
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
+	private void EnterActor(int slot) => Volatile.Write(ref _inActor.Value, slot + 1);
+
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
+	private void LeaveActor() {
+		Volatile.Write(ref _inActor.Value, 0);
+		if (Volatile.Read(ref _halt.Value) != 0) WaitForTakeBack();
+	}
+
+	[MethodImpl(MethodImplOptions.NoInlining)]
+	private void WaitForTakeBack() {
+		var spin = new SpinWait();
+		while (Volatile.Read(ref _halt.Value) != 0) spin.SpinOnce();
 	}
 
 	/// <summary>Envelopes finished by this worker, as last published. Read by the sender.</summary>
@@ -161,7 +216,7 @@ internal sealed class BalancedWorker<TKey, TMsg, TState, TActor>
 			return;
 		}
 
-		Volatile.Write(ref _running.Value, (long)(_handled + 1) << 32 | (uint)envelope.Slot);
+		_taken = _handled + 1;
 		if (envelope.Kind == EnvelopeKind.Message)
 			Receive(envelope.Slot, in envelope.Msg);
 		else
@@ -171,7 +226,11 @@ internal sealed class BalancedWorker<TKey, TMsg, TState, TActor>
 	}
 
 	public void OnBatchEnd() {
-		if (TActor.Merges) DeliverPending();
+		if (TActor.Merges) {
+			_current = -1;
+			DeliverPending();
+		}
+
 		if (_handled != _published) Publish();
 		// The ring's head was published (and fenced) before this run end, so either this read sees the
 		// dispatcher waiting for room, or its recheck after raising the flag sees the room.
@@ -190,7 +249,14 @@ internal sealed class BalancedWorker<TKey, TMsg, TState, TActor>
 	// held-back one.
 	[MethodImpl(MethodImplOptions.AggressiveInlining)]
 	private void HandleMerging(in SlotEnvelope<TMsg> envelope) {
+		_taken++;
+		if (envelope.Kind == EnvelopeKind.Moved) {
+			_handled++;
+			return;
+		}
+
 		var slot = envelope.Slot;
+		_current = slot;
 		var chunk = _store.ChunkOf(slot);
 		var i = slot & SlotStore<TKey, TState>.ChunkMask;
 		var at = chunk.Pending[i];
@@ -241,6 +307,7 @@ internal sealed class BalancedWorker<TKey, TMsg, TState, TActor>
 		for (var k = 0; k < _pendingCount; k++) {
 			var slot = _pendingSlots[k];
 			if (slot < 0) continue;
+			_pendingSlots[k] = -1; // delivered: not to be taken back
 			_store.ChunkOf(slot).Pending[slot & SlotStore<TKey, TState>.ChunkMask] = 0;
 			Receive(slot, in _pendingMsgs[k]);
 			_pendingMsgs[k] = default!;
@@ -262,6 +329,7 @@ internal sealed class BalancedWorker<TKey, TMsg, TState, TActor>
 		var chunk = _store.ChunkOf(slot);
 		var i = slot & SlotStore<TKey, TState>.ChunkMask;
 		ref var state = ref chunk.States[i];
+		EnterActor(slot);
 		try {
 			if (!chunk.Loaded[i] && !Activate(chunk, i)) return; // Load failed: reported, message skipped
 			_actor.Receive(chunk.Keys[i], ref state, in msg);
@@ -271,6 +339,8 @@ internal sealed class BalancedWorker<TKey, TMsg, TState, TActor>
 			Drop(chunk, i);
 			Report(chunk.Keys[i], ex);
 		}
+
+		LeaveActor();
 	}
 
 	[MethodImpl(MethodImplOptions.NoInlining)]
@@ -293,6 +363,7 @@ internal sealed class BalancedWorker<TKey, TMsg, TState, TActor>
 	private void Command(int slot, EnvelopeKind kind) {
 		var chunk = _store.ChunkOf(slot);
 		var i = slot & SlotStore<TKey, TState>.ChunkMask;
+		EnterActor(slot);
 		try {
 			switch (kind) {
 				case EnvelopeKind.Load:
@@ -311,6 +382,8 @@ internal sealed class BalancedWorker<TKey, TMsg, TState, TActor>
 		catch (Exception ex) {
 			Report(chunk.Keys[i], ex);
 		}
+
+		LeaveActor();
 	}
 
 	private void Drop(SlotStore<TKey, TState>.Chunk chunk, int i) {

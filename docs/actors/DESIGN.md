@@ -196,9 +196,15 @@ one worker, so the rest of the host goes on:
   1,024 counters by hash, so another actor is occasionally held back too). `TryTell` returns false instead,
   for a consume loop that must go on with its other partitions.
 - **Rescue.** Every 5 ms while work is unfinished, the dispatcher looks for workers that finished nothing.
-  New actors avoid them, and messages queued behind the stuck one move to other workers, in order. Only
-  the actor being handled stays. Merging actors are not rescued yet: those queued behind a stuck actor
-  wait for it, folded.
+  New actors avoid them, and messages waiting behind the stuck actor are spread over the other workers,
+  actor by actor. This is work stealing done by the dispatcher instead of by idle workers.
+- **Order.** An actor receives its messages in the order `Tell` accepted them, from all producers together.
+  A rescue keeps this: all of an actor's messages move at once, oldest first, to one worker.
+- **Bounded memory.** `ActorDispatcher.MaxQueued` is the most messages held in all queues together: the
+  dispatcher's ring, the workers' rings, parked messages (`maxParked`) and those held back for merging. It is
+  fixed at construction. If parking reaches its limit, every producer waits. Not included: messages in the
+  hands of waiting producers, the state of loaded actors, and the size of a merged message, which is up to
+  the actor's `TryMerge`.
 - **Saturation.** When every worker is full, everyone waits. That is ordinary back-pressure.
 
 Not built, but kept possible: adding and removing workers at run time (state lives in the shared store,
@@ -375,7 +381,7 @@ Library rules, not adapter advice:
 | M3 | `BalancedActorHost`: load-balanced placement, shared slot store, slot reuse | done |
 | M4 | Multi-producer host: `ActorDispatcher` (an `MpWorker` in front of `BalancedActorHost`) | done |
 | M4b | Merging: an actor opts in (`Merges`, `TryMerge`); each balanced worker folds an actor's messages within a run | done |
-| M4c | `ActorDispatcher` never waits for one worker: parking, per-actor back-pressure, `TryTell`, rescue (section 5.6) | done |
+| M4c | `ActorDispatcher` never waits for one worker: parking, per-actor back-pressure, `TryTell`, rescue, `MaxQueued` (section 5.6) | done |
 | M5 | Kafka adapter: the consume loop of section 5.1, offsets, rebalance callbacks | — |
 | M6 | Shards: assign/revoke, shard → worker table, resizing | — |
 | M7 | Pod governor: memory budget, eviction policy | — |

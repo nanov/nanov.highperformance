@@ -93,9 +93,6 @@ internal sealed class SpRingCore<T> : IDisposable {
 	private bool _disposed;
 	private Task? _loopTask; // ThreadPool-async mode only: the worker's consume loop (see StartLoop)
 	private volatile bool _stop; // hard stop (Dispose / cancel) — drop remaining
-	private int _halt; // HaltStop | HaltRecall: what TryTake must look at before it takes a slot
-	private const int HaltStop = 1;
-	private const int HaltRecall = 2;
 	// Consumer index (Head) and producer index (Tail) on separate cache lines: each is written every
 	// item by a different core, so co-locating them ping-pongs the line. 128-byte stride covers Apple
 	// Silicon's 128-byte cache lines as well as x64's 64-byte ones.
@@ -197,7 +194,6 @@ internal sealed class SpRingCore<T> : IDisposable {
 	/// <summary>Set the hard-stop flag and wake every waiter (blocked producer, sync consumer, async consumer).</summary>
 	internal void SignalStop() {
 		_stop = true;
-		Interlocked.Or(ref _halt, HaltStop);
 		_itemEvt.Set();
 		_spaceEvt.Set();
 		_itemReadyAsync?.Set();
@@ -458,8 +454,7 @@ internal sealed class SpRingCore<T> : IDisposable {
 	/// </summary>
 	[MethodImpl(MethodImplOptions.AggressiveInlining)]
 	internal bool TryTake(int head, out T item) {
-		Volatile.Write(ref _idx.Taking, head + 1); // before the _halt read: see BeginRecall
-		if (Volatile.Read(ref _halt) != 0 && !WaitForRecall()) {
+		if (_stop) {
 			item = default!;
 			return false;
 		}
@@ -469,42 +464,6 @@ internal sealed class SpRingCore<T> : IDisposable {
 		if (RuntimeHelpers.IsReferenceOrContainsReferences<T>())
 			slot = default!;
 		return true;
-	}
-
-	// A recall lasts as long as the producer needs to walk the ring; it never waits meanwhile.
-	[MethodImpl(MethodImplOptions.NoInlining)]
-	private bool WaitForRecall() {
-		var spin = new SpinWait();
-		int halt;
-		while ((halt = Volatile.Read(ref _halt)) == HaltRecall) spin.SpinOnce();
-		return (halt & HaltStop) == 0;
-	}
-
-	/// <summary>
-	///   Producer side: stop the consumer from taking more slots, so the producer may rewrite the ones it has
-	///   not taken: <c>[from, to)</c>, through <see cref="GetSlotRef" />. The consumer may still be handling
-	///   the item it took last, <c>from - 1</c>. End with <see cref="EndRecall" />. Copy workers only
-	///   (<see cref="TryTake" />).
-	///   <para>
-	///     The consumer announces a slot (<c>Taking</c>), then reads <c>_halt</c>, with no fence between:
-	///     this runs per item. The producer raises <c>_halt</c>, then reads <c>Taking</c>. The fence both need
-	///     is all paid here, by <see cref="Interlocked.MemoryBarrierProcessWide" />: afterwards either the
-	///     consumer's announcement is visible to this thread, or the consumer's next read sees the halt
-	///     and it leaves the slot alone. Tens of microseconds, so only for a consumer that is stuck anyway.
-	///   </para>
-	/// </summary>
-	internal void BeginRecall(out int from, out int to) {
-		Flush();
-		DebugBeginProduce();
-		Interlocked.Or(ref _halt, HaltRecall);
-		Interlocked.MemoryBarrierProcessWide();
-		from = Volatile.Read(ref _idx.Taking);
-		to = _idx.Tail;
-	}
-
-	internal void EndRecall() {
-		Interlocked.And(ref _halt, ~HaltRecall); // releases the rewritten slots to the consumer
-		DebugEndProduce();
 	}
 
 	/// <summary>
@@ -784,13 +743,12 @@ internal sealed class SpRingCore<T> : IDisposable {
 ///   by the producer, and the parked flags are written only around a park (guard phase entry, slow-path exit) but read per
 ///   item by the opposite side (see SIGNALING INVARIANT).
 /// </summary>
-[StructLayout(LayoutKind.Explicit, Size = 768)]
+[StructLayout(LayoutKind.Explicit, Size = 640)]
 internal struct PaddedIndices {
 	[FieldOffset(128)] public int Head;
 	[FieldOffset(256)] public int Tail;
 	[FieldOffset(384)] public int ConsumerParked; // 1 from WaitForItemSlow's guard phase to its exit / while armed via WaitForItemAsync
 	[FieldOffset(512)] public int ProducerParked; // 1 from WaitForSpaceSlow's guard phase to its exit
-	[FieldOffset(640)] public int Taking; // consumer: index after the slot it is taking or took last (see BeginRecall)
 }
 
 /// <summary>

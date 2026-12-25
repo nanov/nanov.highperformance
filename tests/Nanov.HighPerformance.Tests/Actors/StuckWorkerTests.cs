@@ -19,6 +19,7 @@ public class StuckWorkerTests {
 		public readonly ConcurrentDictionary<int, int> Active = new();
 		public readonly ConcurrentDictionary<int, long> Received = new(); // sum of counts, per key
 		public int GateKey = StuckKey;
+		public int GateBelow; // keys below this are held too
 		public int Held;
 		public int Overlaps;
 		public int OrderViolations;
@@ -36,7 +37,7 @@ public class StuckWorkerTests {
 
 	private static void Receive(Recorder rec, int key, in Msg msg) {
 		if (rec.Active.AddOrUpdate(key, 1, static (_, n) => n + 1) != 1) Interlocked.Increment(ref rec.Overlaps);
-		if (key == Volatile.Read(ref rec.GateKey) && !rec.Gate.IsSet) {
+		if ((key == Volatile.Read(ref rec.GateKey) || key < rec.GateBelow) && !rec.Gate.IsSet) {
 			Interlocked.Increment(ref rec.Held);
 			rec.Gate.Wait();
 			Interlocked.Decrement(ref rec.Held);
@@ -299,5 +300,125 @@ public class StuckWorkerTests {
 		Assert.That(d.Completion.Wait(10_000), Is.True);
 		Assert.That(rec.Received[StuckKey], Is.EqualTo(1 + n), "every contribution once");
 		Assert.That((rec.OrderViolations, rec.Overlaps), Is.EqualTo((0, 0)));
+	}
+
+	// The order a key's messages were accepted in, across producers: each Tell is made under the key's lock,
+	// so its sequence is the order the dispatcher was given. Forced rescues move keys around all the time.
+	[TestCase(false, Capacity)]
+	[TestCase(true, Capacity)]
+	[TestCase(false, 2)]
+	[TestCase(true, 128)]
+	public void A_Key_Receives_In_The_Order_All_Its_Producers_Sent(bool merging, int capacity) {
+		var rec = new Recorder { GateKey = -1 };
+		if (merging)
+			RunShared(rec, new BalancedActorHost<int, Msg, long, SummingActor>(new(rec), Workers, capacity) { RescueAlways = true });
+		else
+			RunShared(rec, NewHost(rec, capacity, rescueAlways: true));
+	}
+
+	private static void RunShared<TActor>(Recorder rec, BalancedActorHost<int, Msg, long, TActor> host)
+		where TActor : struct, IActor<int, Msg, long> {
+		const int producers = 4, perProducer = 15_000, keys = 150; // more keys than a merge window holds
+		using var d = new ActorDispatcher<int, Msg, long, TActor>(host, 64);
+		using var open = new OpenGate(rec);
+		d.Start();
+		var next = new long[keys];
+		var locks = Enumerable.Range(0, keys).Select(static _ => new object()).ToArray();
+		var threads = Enumerable.Range(0, producers).Select(p => Start(() => {
+			var random = new Random(p);
+			for (var i = 0; i < perProducer; i++) {
+				var key = random.Next(keys);
+				lock (locks[key]) d.Tell(key, new(0, next[key]++)); // one sequence per key: LastSeq checks it
+			}
+		})).ToArray();
+		for (var round = 0; threads.Any(static t => t.IsAlive); round++) {
+			Volatile.Write(ref rec.GateKey, round % keys);
+			rec.Gate.Reset();
+			Thread.Sleep(round % 3);
+			rec.Gate.Set();
+			if (round > 40_000) Assert.Fail("producers stalled");
+		}
+
+		d.TryComplete();
+		Assert.That(d.Completion.Wait(20_000), Is.True);
+		Assert.That((rec.OrderViolations, rec.Overlaps, host.ParkedCount), Is.EqualTo((0, 0, 0)));
+		for (var key = 0; key < keys; key++) {
+			Assert.That(rec.Received[key], Is.EqualTo(next[key]), $"key {key}: every message once");
+			Assert.That(rec.LastSeq[(key, 0)], Is.EqualTo(next[key] - 1));
+		}
+	}
+
+	// The worker gets stuck delivering its merge window: messages it already holds for other actors move too.
+	[Test]
+	public void Messages_Held_Back_For_Merging_Are_Rescued() {
+		const int keys = 200;
+		var rec = new Recorder();
+		var host = new BalancedActorHost<int, Msg, long, SummingActor>(new(rec), Workers, 1024);
+		using var d = new ActorDispatcher<int, Msg, long, SummingActor>(host, 1024);
+		using var open = new OpenGate(rec);
+		rec.Gate.Reset();
+		for (var i = 0; i < 3; i++)
+		for (var k = 0; k < keys; k++) d.Tell(k, new(0, i)); // in one run: every worker starts with a full window
+		d.Start();
+		WorkerTestUtil.AwaitProgress(() => rec.Received.Count(static r => r.Key != StuckKey && r.Value == 3), keys - 1);
+		Assert.That(rec.Held, Is.EqualTo(1), "with the gate still closed");
+		rec.Gate.Set();
+		d.TryComplete();
+		Assert.That(d.Completion.Wait(10_000), Is.True);
+		Assert.That(rec.Received[StuckKey], Is.EqualTo(3));
+		Assert.That((rec.OrderViolations, rec.Overlaps), Is.EqualTo((0, 0)));
+	}
+
+	// Producers that never stop, against actors that never finish: what was accepted and not yet handled
+	// stays within MaxQueued, whatever the way it is sent and wherever it waits.
+	[TestCase(1, false, 0)]
+	[TestCase(Workers, false, 0)]
+	[TestCase(1, true, 0)]
+	[TestCase(Workers, true, 0)]
+	[TestCase(1, true, 32)]
+	public void Queued_Messages_Never_Exceed_The_Limit(int stuckKeys, bool batched, int maxParked) {
+		const int producers = 4, batch = 5_000;
+		var rec = new Recorder { GateBelow = stuckKeys };
+		var host = NewHost(rec);
+		var d = new ActorDispatcher<int, Msg, long, FifoActor>(host, 64, maxParked);
+		rec.Gate.Reset();
+		long sent = 0;
+		try {
+			d.Start();
+			for (var p = 0; p < producers; p++) {
+				var id = p;
+				Start(() => {
+					var random = new Random(id);
+					var run = new ActorMessage<int, Msg>[batch];
+					for (long i = 0;; i++) {
+						var key = random.Next(2) == 0 ? random.Next(Workers) : random.Next(100_000); // stuck, or new
+						if (!batched) {
+							if (!d.Tell(key, new(id, i))) return;
+							Interlocked.Increment(ref sent);
+							continue;
+						}
+
+						run[i % batch] = new(key, new(id, i));
+						if (i % batch != batch - 1) continue;
+						if (!d.TellBatch(run)) return;
+						Interlocked.Add(ref sent, batch);
+					}
+				});
+			}
+
+			var most = 0L;
+			for (var until = Environment.TickCount64 + 1_000; Environment.TickCount64 < until; Thread.Sleep(1)) {
+				var accepted = Interlocked.Read(ref sent);
+				most = Math.Max(most, accepted - Interlocked.Read(ref rec.Handled));
+				Assert.That(host.ParkedCount, Is.LessThanOrEqualTo(host.MaxParked));
+			}
+
+			Assert.That(rec.Held, Is.GreaterThan(0));
+			Assert.That(most, Is.LessThanOrEqualTo(d.MaxQueued));
+		}
+		finally {
+			rec.Gate.Set();
+			d.Dispose();
+		}
 	}
 }

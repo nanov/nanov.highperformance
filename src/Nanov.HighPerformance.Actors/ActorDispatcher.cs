@@ -49,6 +49,7 @@ public sealed class ActorDispatcher<TKey, TMsg, TState, TActor> : IDisposable
 	where TActor : struct, IActor<TKey, TMsg, TState> {
 	private readonly BalancedActorHost<TKey, TMsg, TState, TActor> _host;
 	private readonly MpWorker<ActorMessage<TKey, TMsg>, DispatchHandler> _inbox;
+	private const int CheckEvery = 256; // messages of a batch sent per look at the actors' budgets
 	private readonly ParkingLot<TMsg> _parked;
 	private readonly TaskCompletionSource _completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
 	private CancellationTokenSource? _stop; // null: not started; s_disposed: disposed
@@ -60,15 +61,31 @@ public sealed class ActorDispatcher<TKey, TMsg, TState, TActor> : IDisposable
 	///   Dispatcher ring capacity (rounded up to a power of two); producers block while it is full. Size it
 	///   for a few producer batches.
 	/// </param>
-	public ActorDispatcher(BalancedActorHost<TKey, TMsg, TState, TActor> host, int capacity) {
+	/// <param name="maxParked">
+	///   The most messages that may wait outside the rings for actors on full workers. 0: enough that one
+	///   stuck actor can't use it up. At the limit every producer waits. See <see cref="MaxQueued" />.
+	/// </param>
+	public ActorDispatcher(BalancedActorHost<TKey, TMsg, TState, TActor> host, int capacity, int maxParked = 0) {
+		ArgumentOutOfRangeException.ThrowIfNegative(maxParked);
 		_host = host;
 		var ring = Math.Max(capacity, 2);
-		_parked = host.EnableParking(RequestPump);
+		if (maxParked == 0) maxParked = host.MaxInWorkers + 2 * ring + 4 * CheckEvery;
+		_parked = host.EnableParking(RequestPump, maxParked);
 		_inbox = new(new(host, _parked), ring, "actor-dispatcher", releaseEvery: ring / 2);
+		MaxQueued = _inbox.Capacity + host.MaxInWorkers + maxParked;
 	}
 
 	// A full worker has room again, or a stall check is due: the dispatcher sees to it at its next run end.
 	private void RequestPump() => _inbox.RequestBatchEnd();
+
+	/// <summary>
+	///   The most messages this dispatcher and its host hold at any time, in every queue together: the
+	///   dispatcher's ring, the workers' rings, parked messages and those held back for merging. Fixed at
+	///   construction, so queue memory is at most this times the size of a message (for merging actors: of a
+	///   merged message, whose size is up to the actor). Not included: messages in the hands of producers
+	///   that wait, and the state of loaded actors.
+	/// </summary>
+	public int MaxQueued { get; }
 
 	/// <summary>The host behind the dispatcher (for its read-only counters).</summary>
 	public BalancedActorHost<TKey, TMsg, TState, TActor> Host => _host;
@@ -125,11 +142,17 @@ public sealed class ActorDispatcher<TKey, TMsg, TState, TActor> : IDisposable
 	}
 
 	/// <summary>
-	///   Send <paramref name="messages" /> in order, as one run per dispatcher-ring capacity. Any thread.
+	///   Send <paramref name="messages" /> in order, in runs of up to 256. Any thread.
 	///   Blocks like <see cref="Tell" />: at a congested actor's message, the ones before it are sent first.
 	///   False once completed or disposed (runs already claimed are still delivered).
 	/// </summary>
 	public bool TellBatch(ReadOnlySpan<ActorMessage<TKey, TMsg>> messages) {
+		for (; messages.Length > CheckEvery; messages = messages[CheckEvery..])
+			if (!TellRun(messages[..CheckEvery])) return false;
+		return TellRun(messages);
+	}
+
+	private bool TellRun(ReadOnlySpan<ActorMessage<TKey, TMsg>> messages) {
 		if (_parked.Quiet) return _inbox.DispatchBatch(messages);
 		var sent = 0;
 		for (var i = 0; i < messages.Length; i++) {
