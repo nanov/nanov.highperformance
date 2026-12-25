@@ -70,38 +70,54 @@ public class BatchedReleaseTests {
 		Assert.That(Volatile.Read(ref state.Processed), Is.EqualTo(18));
 	}
 
-	// Batched release: a producer parked on a full ring is NOT released per item — it waits for the
-	// worker's normal flush (every 4 items here, or the run end) — but it is always released. Gate the
-	// handler on item 0 with the ring full: freeing item 0 alone does not unblock the producer; the
-	// batch flush a few items later does.
+	// Batched release: a producer parked on a full ring is NOT released per item, only at the worker's
+	// normal flush (every 4 items here). The ring is filled and the producer parked before Start, so the
+	// worker drains one run of 16 with the parked flag up from its first item: Eager would free a slot
+	// before item 0's handler. Gated in item 2 (3 slots pending) nothing is free yet; in item 3 the step
+	// has published 4 slots, well before the run end.
 	[Test]
 	public void Batched_Release_Frees_A_Parked_Producer_At_The_Next_Flush() {
-		var entered = new ManualResetEventSlim(false);
-		var gate = new ManualResetEventSlim(false);
+		using var beforeFlush = new ManualResetEventSlim(false);
+		using var gate = new ManualResetEventSlim(false);
+		using var finish = new ManualResetEventSlim(false);
 		var state = new HookState {
 			Hook = i => {
-				if (i != 0) return;
-				entered.Set();
-				gate.Wait();
+				if (i == 2) {
+					beforeFlush.Set();
+					gate.Wait();
+				} else if (i == 3) {
+					finish.Wait();
+				}
 			}
 		};
 		using var w = new SpWorker<int, HookHandler>(new HookHandler(state), 16, release: ProducerRelease.Batched);
-		w.Start();
+		for (var i = 0; i < 16; i++) Assert.That(w.Dispatch(i), Is.True);
 
-		Assert.That(w.Dispatch(0), Is.True);
-		Assert.That(entered.Wait(2000), Is.True);
-		for (var i = 1; i <= 15; i++) Assert.That(w.Dispatch(i), Is.True); // ring now full (Head unpublished)
-
-		var blocked = Task.Run(() => {
-			for (var i = 16; i < 100; i++)
+		var accepted = 0;
+		var producer = Task.Run(() => {
+			for (var i = 16; i < 100; i++) {
 				if (!w.Dispatch(i)) return false;
+				Interlocked.Increment(ref accepted);
+			}
+
 			return true;
 		});
-		Assert.That(blocked.Wait(50), Is.False, "producer should be parked on the full ring");
+		try {
+			Assert.That(producer.Wait(50), Is.False, "producer should be parked on the full ring");
+			w.Start();
+			Assert.That(beforeFlush.Wait(2000), Is.True);
+			Assert.That(producer.Wait(50), Is.False);
+			Assert.That(Volatile.Read(ref accepted), Is.Zero, "no per-item release for the parked producer");
 
-		gate.Set();
-		Assert.That(blocked.Wait(5000), Is.True, "the next batch flush must release the producer");
-		Assert.That(blocked.Result, Is.True);
+			gate.Set();
+			WorkerTestUtil.AwaitProgress(() => Volatile.Read(ref accepted), 4);
+		} finally {
+			gate.Set();
+			finish.Set();
+		}
+
+		Assert.That(producer.Wait(5000), Is.True, "the next batch flush must release the producer");
+		Assert.That(producer.Result, Is.True);
 
 		w.TryComplete();
 		WorkerTestUtil.AwaitCompletionOrStall(w.Completion, () => Volatile.Read(ref state.Processed), 100);

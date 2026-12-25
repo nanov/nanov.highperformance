@@ -162,6 +162,26 @@ public class SignalingStressTests {
 		Assert.That(state.OutOfOrder, Is.Zero);
 	}
 
+	// The same sweep on MpWorker, whose consumer spins for about 75 us and then parks. One producer at a
+	// time: with several, another one's send would rescue a lost wake.
+	[Test]
+	public void Mp_Idle_Gap_Sweep_No_Lost_Wakeup() {
+		var state = new CountState();
+		using var w = new MpWorker<int, CountingHandler>(new CountingHandler(state), 4);
+		w.Start();
+
+		const int n = 4000;
+		for (var i = 0; i < n; i++) {
+			SpinFor(GapTicks(i));
+			Assert.That(w.Dispatch(i), Is.True);
+			WorkerTestUtil.AwaitProgressSpinning(() => Volatile.Read(ref state.Processed), i + 1);
+		}
+
+		w.TryComplete();
+		WorkerTestUtil.AwaitCompletionOrStall(w.Completion, () => Volatile.Read(ref state.Processed), n);
+		Assert.That(state.OutOfOrder, Is.Zero);
+	}
+
 	// The producer-side twin: a full ring of 1 or 2 and a handler that holds each item for the swept
 	// gap, so every Dispatch waits for space through a different phase of WaitForSpaceSlow. A lost space
 	// wake leaves the producer parked with the ring drained: Dispatched plateaus.

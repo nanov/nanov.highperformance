@@ -116,8 +116,6 @@ public class SpWorkerTests {
 		w.Dispose();
 	}
 
-	// Object created and dispatched in a non-inlined frame so the only strong reference is the ring slot.
-	[MethodImpl(MethodImplOptions.NoInlining)]
 	// --- end of batch ------------------------------------------------------------------------------
 
 	// Items queued before Start form one run: one OnBatchEnd, after all of them.
@@ -127,9 +125,9 @@ public class SpWorkerTests {
 		for (var i = 0; i < 5; i++) w.Dispatch(i);
 		w.Start();
 		WorkerTestUtil.AwaitProgress(() => WorkerTestUtil.CountOf(w.BatchEnds), 1);
-		Assert.That(w.BatchEnds[0], Is.EqualTo(5), "one batch end, after the whole run");
 		w.TryComplete();
 		Assert.That(w.Completion.Wait(2000), Is.True);
+		Assert.That(w.BatchEnds, Is.EqualTo(new[] { 5 }), "one batch end, after the whole run");
 	}
 
 	// Every handled item is followed by a batch end before the worker waits again: the last batch end
@@ -200,22 +198,47 @@ public class SpWorkerTests {
 	[TestCase(2)]
 	[TestCase(8)]
 	[TestCase(64)]
-	public async Task Deferred_Churn_On_Small_Rings_Delivers_Everything_In_Order(int capacity) {
+	public void Deferred_Churn_On_Small_Rings_Delivers_Everything_In_Order(int capacity) {
 		using var w = new Rec(capacity, hook: i => { if (i % 1000 == 0) Thread.Sleep(1); });
 		w.Start();
 
 		const int n = 50_000;
-		await Task.Run(() => {
+		var dispatched = 0;
+		var producer = Task.Run(() => {
 			for (var i = 0; i < n; i++) {
 				w.DispatchDeferred(i);
+				Volatile.Write(ref dispatched, i + 1);
 				if (i % 100 == 99) w.Flush(); // a bounded "poll batch"
 			}
 
 			w.Flush();
 		});
+		WorkerTestUtil.AwaitCompletionOrStall(producer, () => Volatile.Read(ref dispatched), n);
 		w.TryComplete();
 		WorkerTestUtil.AwaitCompletionOrStall(w.Completion, () => WorkerTestUtil.CountOf(w.Processed), n);
 		Assert.That(w.Processed, Is.EqualTo(Enumerable.Range(0, n)));
+	}
+
+	// HasRoom counts staged items as taken slots: a ring full of published + staged items has no room.
+	[TestCase(0)]
+	[TestCase(3)] // below the auto-publish threshold (4), so they stay staged
+	public void HasRoom_Is_False_On_A_Full_Ring_And_True_Again_After_A_Drain(int staged) {
+		using var w = new SpWorker<object, NoopObjHandler>(new NoopObjHandler(), 16);
+		var item = new object();
+		for (var i = 0; i < 16 - staged; i++) {
+			Assert.That(w.HasRoom(), Is.True);
+			w.Dispatch(item);
+		}
+
+		for (var i = 0; i < staged; i++) {
+			Assert.That(w.HasRoom(), Is.True);
+			w.DispatchDeferred(item);
+		}
+
+		Assert.That(w.HasRoom(), Is.False);
+		w.Start();
+		w.Flush();
+		WorkerTestUtil.AwaitProgress(() => w.HasRoom() ? 1 : 0, 1);
 	}
 
 	[Test]
@@ -239,6 +262,8 @@ public class SpWorkerTests {
 		Assert.That(w.DispatchDeferred(1), Is.False);
 	}
 
+	// Object created and dispatched in a non-inlined frame so the only strong reference is the ring slot.
+	[MethodImpl(MethodImplOptions.NoInlining)]
 	private static WeakReference<object> DispatchTransient(SpWorker<object, NoopObjHandler> w) {
 		var obj = new object();
 		var weak = new WeakReference<object>(obj);

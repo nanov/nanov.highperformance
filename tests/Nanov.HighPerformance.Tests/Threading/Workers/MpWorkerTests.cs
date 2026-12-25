@@ -273,7 +273,7 @@ public class MpWorkerTests {
 				if ((i & 1) == 0) Assert.That(w.Dispatch(Encode(p, i)), Is.True);
 				else Assert.That(w.DispatchBatch([Encode(p, i)]), Is.True);
 				var target = Interlocked.Increment(ref sent);
-				if (i % 3 == p) WorkerTestUtil.AwaitProgress(() => WorkerTestUtil.CountOf(w.Processed), target - 2);
+				if (i % 3 == p) WorkerTestUtil.AwaitProgress(() => WorkerTestUtil.CountOf(w.Processed), target);
 				if (i % 10 == 0) Thread.Sleep(1);
 			}
 		});
