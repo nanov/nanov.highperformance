@@ -10,21 +10,39 @@ the stuff to not get wrong when editing.
 The whole design is correct **only** under strict single-producer / single-consumer. Wakeups are
 gated by **parked-waiter flags**, not by re-deriving the empty/full edge from the other side's
 index: each side raises its flag (`_idx.ConsumerParked` / `_idx.ProducerParked`, each on its own
-padded cache line) when it ENTERS its slow path — before the spin phase (`WaitForItemSlow` /
-`WaitForSpaceSlow`) or before arming the async wait (`WaitForItemAsync`) — and clears it on exit
-(sync: `finally`; async: `AckWake`, called by the loop once per wake). The opposite side signals
+padded cache line) on its way to a park and clears it when it leaves its slow path (sync: `finally`;
+async: `AckWake`, called by the loop once per wake). The opposite side signals
 (`_itemEvt` / `_spaceEvt` / `_itemReadyAsync`) only when it sees the flag up — a warm-line read,
 replacing the per-item cross-core read of the opposite index.
 
-**A signal may be spurious, never lost.** The flag goes up *before* the waiter's final recheck of
-the other index, and that recheck is ordered after the flag write — by an `Interlocked.MemoryBarrier()`
-before every kernel park (cold, sync side) or by the `WaitAsync` CAS in arm-then-recheck (async
-side). So either the committer sees the flag (and Sets — possibly spuriously while the waiter is
-still spinning: harmless, the events latch), or the waiter sees the fresh index and never parks.
-On the sync side (no per-commit fence in `CommitTail`), the consumer's ~200-iteration spin
-re-reading the index is the load-bearing mask for the store-buffer window; the async consumer has no spin phase, so `CommitTail`'s async branch keeps its
-per-commit `Interlocked.MemoryBarrier()` (StoreLoad — `Volatile` release/acquire does NOT order a
-store before a subsequent load of a different location on ARM64/Apple Silicon).
+**Sync waiters spin in two phases** (`WaitForItemSlow` / `WaitForSpaceSlow`, `SpinThreshold` = 200
+polls of `Thread.SpinWait(10)`, about 370 ns each on an M4):
+
+1. **Quiet phase** (the first `SpinThreshold - GuardSpins` = 100 polls, about 37 µs): flag DOWN. A
+   waiter that is only spinning costs the other side nothing: no event `Set`, no flag-line miss, and
+   an Eager worker does not fall into per-item release for it. This is where a consumer that keeps up
+   with its producer, or a producer that waits for the next release step, finds what it waits for.
+2. **Guard phase** (the last `GuardSpins` = 100 polls): flag UP, each poll re-reads the index. Then a
+   full fence, a final recheck, and the kernel park. The flag stays up across a wake that finds
+   nothing; the waiter then redoes the guard phase only.
+
+Poll length is part of the throughput design, not a detail. The **consumer's polls are all a full
+`SpinWait(10)`**: each poll takes the `Tail` line from the producer, so with a per-item `Dispatch`
+short polls drain runs of one or two and the pair falls into lock-step. One `SpinWait(1)` first poll
+gave back the whole `Dispatch` gain of the quiet phase (measured, see `memory.md`); it does cut
+ping-pong latency from about 375 ns to about 85 ns, so it is a latency/throughput trade, settled for
+throughput. The **producer's first poll is a `SpinWait(1)`**: `Head` is stored once per release
+step, so polling it early costs the worker nothing.
+
+**A signal may be spurious, never lost.** Both committers fence: `CommitTail` / `PublishHead`
+store their index, run `Interlocked.MemoryBarrier()`, then read the flag. Each waiter stores its flag,
+fences (sync: before the kernel park; async: the `WaitAsync` CAS in arm-then-recheck), then rechecks
+the index. That is a Dekker pair: either the committer sees the flag and Sets (possibly spuriously,
+while the waiter is still in its guard phase: harmless, the events latch), or the waiter's recheck
+sees the new index and it does not park. The proof does not depend on spin lengths; the two phases
+are a throughput choice. (`Volatile` release/acquire does NOT order a store before a later load of a
+different location on ARM64/Apple Silicon, hence the full fences.) Cost: one fence per commit
+(per item for `Dispatch`, per run for `Flush`), one per release step in `PublishHead`.
 
 Things that must stay exactly as they are:
 
@@ -38,7 +56,8 @@ Things that must stay exactly as they are:
   re-read `_tail` **after** observing `_completed` (published with release after the producer's
   last commit) — without the re-read a stale empty check silently drops the tail items. `_stop`
   (hard stop) still exits without draining — that's the drop-on-cancel contract.
-- The pre-park fence + final recheck in both sync slow paths.
+- In both sync slow paths: flag up → (guard polls) → fence → final recheck → park, in that order.
+- The full fence in `CommitTail` and in `PublishHead`, between the index store and the flag read.
 
 **A second concurrent producer, or advancing `_head` off the worker thread, breaks this and hangs
 silently.** If you touch `SpRingCore` producer/consumer/signaling code, preserve this exactly. The
@@ -55,8 +74,14 @@ full write-up lives in the `SpRingCore<T>` XML doc. The regression net is
 
 The four FIFO workers release slots in batches: the drain loop keeps a LOCAL head cursor and
 publishes (`PublishHead`, absolute value) every `_flushThreshold` items
-(`max(1, min(32, capacity/4))`), at every run boundary, and IMMEDIATELY when `ProducerParked` is
-up (checked per item — warm line). Slots are still copied out / cleared per item (`TryTake` /
+(`max(1, min(32, capacity/4))`, or the release step set via `SpWorker(releaseEvery:)`), at every run
+boundary, and — with `ProducerRelease.Eager` (default) — IMMEDIATELY when `ProducerParked` is up
+(checked per item — warm line). The flag goes up only after the producer's quiet spin phase (about
+37 µs): a producer that has waited less is released at the normal step, so fast handlers don't run in
+one-slot lock-step with it. `ProducerRelease.Batched` drops that per-item release: a parked
+producer is woken by the next normal flush (`PublishHead` still reads the flag, so the protocol is
+unchanged; only the bound coarsens to one release step). The actor hosts use Batched + step
+capacity/2 (see `memory.md`). Slots are still copied out / cleared per item (`TryTake` /
 `ReleaseDeferred`). Rules that keep this safe — don't break them:
 
 - **Flush at every run boundary, before every re-claim/park.** An empty ring must imply everything
@@ -64,8 +89,8 @@ up (checked per item — warm line). Slots are still copied out / cleared per it
   `WaitForItemAsync` are only ever reached with the batch flushed.
 - **`HandleScope.Release` publishes immediately** (it's the handler-facing "free this slot NOW"
   API); only the loops' automatic releases defer via the internal `ReleaseDeferred`. Worst-case
-  producer wait on a full ring is one handler duration (pre-handler flag check), not one batch —
-  the documented coarsening of the old per-item bound.
+  producer wait on a full ring (Eager) is its quiet spin phase plus one handler duration
+  (pre-handler flag check), not one batch — the documented coarsening of the old per-item bound.
 - **`PublishHead(n)` requires every slot below `n` to be cleared/copied out already.** The loops
   guarantee it by construction (clear-at-take / clear-at-deferral, in order).
 - The keyed workers still use the per-item `TryTakeAndAdvance`/`AdvanceHead` path — don't move
@@ -81,9 +106,9 @@ Regression net: `BatchedReleaseTests` (+ `SignalingStressTests` for the park chu
   `CoalescingKeyMap` (conflation = last-wins overwrite + 3-state presence; coalescing = additive merge +
   4-state lock). Do **not** reintroduce public base classes — a public worker
   can't derive from an internal base (CS0060), and we deliberately keep the cores internal. Public
-  surface: the six workers (the four FIFO + `ConflationSpWorker` + `CoalescingSpWorker`), their handler
+  surface: the seven workers (the four FIFO + `ConflationSpWorker` + `CoalescingSpWorker` + `MpWorker`), their handler
   interfaces (the four `IWorkerHandler` + `IConflationWorkerHandler` + `ICoalescingWorkerHandler`),
-  `PublishScope<T>`, `HandleScope<T>`, `IWorkerQueue`. Keep it tight.
+  `PublishScope<T>`, `HandleScope<T>`, `IWorkerQueue`, `ProducerRelease`. Keep it tight.
 - **Devirtualized struct handlers.** Workers are `…<T, THandler> where THandler : struct,
   I…Handler<T>`. Per-item `Handle`/`OnError`/`OnCompleted` go through the struct field so the JIT
   inlines them. Never store the handler as an interface reference or call it virtually.
@@ -98,10 +123,10 @@ Regression net: `BatchedReleaseTests` (+ `SignalingStressTests` for the park chu
   generic types can't have `[StructLayout(LayoutKind.Explicit)]`. Don't fold the indices back into
   plain adjacent fields. (Local laptop benchmarks were too noisy — error > mean — to quantify the
   win; it's the standard Disruptor technique, correct and harmless, kept on that basis.)
-- **Producer-cached gating sequence.** `TryReserve` checks fullness against `_cachedHead` (a
+- **Producer-cached gating sequence.** `TryReserve` checks fullness against `_p.CachedHead` (a
   producer-private lower bound on the consumer's `Head`) and only re-reads the real `_idx.Head` — one
-  cross-core acquire — when the cache says "full"; `WaitForSpaceSlow` refreshes `_cachedHead` on exit.
-  `Head` only advances, so `_cachedHead ≤ Head` always — it can only over-estimate fullness
+  cross-core acquire — when the cache says "full"; `WaitForSpaceSlow` refreshes `_p.CachedHead` on exit.
+  `Head` only advances, so `_p.CachedHead ≤ Head` always — it can only over-estimate fullness
   (conservative, never overwrites a live slot). Producer-only field ⇒ no synchronization. This is the
   LMAX gating-sequence technique and the producer-side mirror of the consumer's per-run `Tail` batch
   in `TryClaimRun`; it removes the per-enqueue read of the consumer's line while the ring isn't full.
@@ -116,16 +141,10 @@ Regression net: `BatchedReleaseTests` (+ `SignalingStressTests` for the park chu
 - **Value-worker slot clearing is handler-driven, not `= default`.** The value handlers
   (`IValueWorkerHandler` / `IAsyncValueWorkerHandler`) carry a `void Clear(ref T value)` that runs on
   **every** slot release — early (`HandleScope.Release` called mid-`Handle`, e.g. to free the slot for a
-  long-running task) *or* the loop's auto-release — via `SpRingCore.ClearAndAdvanceHead` (one call from
-  `Release`: clear then `AdvanceHead`). It replaced the old whole-struct `slot = default` (a wide write
-  that defeated the zero-copy point); the handler nulls just its reference fields / returns pooled
-  buffers. Reaching the (THandler-typed) `Clear` from the THandler-erased core/scope is the job of the
-  tiny `SlotCleaner<T>` struct (`Internal/SlotCleaner.cs`): a GC-tracked `object` holder (the worker) +
-  a `delegate*` to a **static** trampoline the worker supplies (`&ClearTrampoline`, which `Unsafe.As`-es
-  the holder back to the closed worker type and calls `_handler.Clear`). Nothing is a raw pointer into
-  the GC heap, so it survives compaction; the only `unsafe` lives in `SlotCleaner` + each worker's
-  one-line `MakeCleaner`. Copy workers never bind a cleaner (`Clear` no-ops) and never create a scope.
-  Don't reintroduce the `IsReferenceOrContainsReferences<T>` `= default` clear.
+  long-running task) *or* the loop's auto-release. The core reaches it through `SlotCleaner<T>`
+  (`Internal/SlotCleaner.cs`, mechanism in its XML doc). Copy workers never bind a cleaner. Don't
+  reintroduce the whole-struct `IsReferenceOrContainsReferences<T>` `= default` clear: it's a wide
+  write that defeats the zero-copy point.
 - **Sync vs async use two different core paths — don't cross them.**
   - *Sync* (`SpWorker` / `ValueSpWorker`): dedicated-thread core ctor
     (`new SpRingCore<T>(capacity, threadName, runLoop)`), blocking run-claim consumer (`TryClaimRun`
@@ -136,14 +155,12 @@ Regression net: `BatchedReleaseTests` (+ `SignalingStressTests` for the park chu
     ctor (`new SpRingCore<T>(capacity)`), `TryClaimRunNow` (non-blocking run-claim — the no-park twin
     of `TryClaimRun`; drain `[head, available)` with `TryTake` (copy) / `HandleScope`+`ReleaseDeferred`
     (value) per item under the batched head publish, one `_idx.Tail` read per run, then re-claim), and
-    `WaitForItemAsync`. (This replaced the
-    old per-item `TryClaimNow`/`TryDequeueNow`, which read `_idx.Tail` every item; the run-claim mirrors
-    the sync consumer's batching for the sync-completing-handler case.) The continuation resumes on the
-    pool — no thread parked per `await` — so it
+    `WaitForItemAsync`. Don't go back to a per-item claim/dequeue that reads `_idx.Tail` every item.
+    The continuation resumes on the pool — no thread parked per `await` — so it
     matches/beats `Channel<T>` for truly-async serial handlers. The scope worker reads + `Release()`s
     the `HandleScope` **synchronously before any await** (ref struct can't cross await); `Dispose`
-    is `_core.Dispose()`: `SignalStop()`, join the loop task (`StartLoop` keeps it), free the events. (We removed the old dedicated-thread
-    async workers and their `_processDoneEvt` rendezvous — don't reintroduce them.)
+    is `_core.Dispose()`: `SignalStop()`, join the loop task (`StartLoop` keeps it), free the events. Don't reintroduce
+    dedicated-thread async workers or a `_processDoneEvt`-style rendezvous.
   - *EC suppression:* `Start` → `SpRingCore.StartLoop` wraps the `Task.Run` in `ExecutionContext.SuppressFlow()` so the loop
     runs with a clean EC — the start-caller's `AsyncLocal`/`Activity.Current` is captured once at
     `Start` and would otherwise wrongly wrap *every* handler invocation. Items are decoupled; per-item
@@ -157,32 +174,26 @@ Regression net: `BatchedReleaseTests` (+ `SignalingStressTests` for the park chu
   returns a struct `ValueTask<bool>` (completed-true item available / completed-false stop-or-drained
   / the `AsyncAutoResetEvent`'s pending wait, result `true` = "woke" → the loop re-checks). The
   `AsyncAutoResetEvent` is a reused, **lock-free** `IValueTaskSource<bool>` (single state machine over
-  one `_continuation` field + a sentinel; set on the empty→non-empty edge by `CommitTail` when
-  `_itemReadyAsync != null`, and by `SignalStop`/`TryComplete`). Making `WaitForItemAsync` `async` again would box a state machine per
+  one `_continuation` field + a sentinel; set by `CommitTail` when `ConsumerParked` is up, and by
+  `SignalStop`/`TryComplete`). Making `WaitForItemAsync` `async` again would box a state machine per
   empty wait — don't. The only per-loop allocation left is `RunLoopAsync`'s one-time box; per-item
   handler state-machine boxing (when the handler genuinely suspends) is inherent to async and the
   channel pays it too.
-  - `AsyncAutoResetEvent` is **lock-free**: a single state machine over one `_continuation` field
-    (sentinel `s_signaled`), resolved by `Interlocked.CompareExchange`, modeled on the BCL's
-    `AsyncOperation` / `SocketAsyncEventArgs`. **Do not** go back to the earlier `MRVTSC` + external
-    `_signaled`/`_waiting` latch: those are two state machines with a desync **seam** that lost a
-    wakeup under cap-2 churn (consistent hang). The single-field design has no seam. It also
-    implements `IThreadPoolWorkItem` and queues **itself** (reused) to resume the waiter, so the
-    suspend→wake path allocates nothing (no per-wake delegate/work-item wrapper). Contract: **single
-    serial waiter** + **multiple concurrent setters**; the resume runs on the ThreadPool without
-    EC/scheduler capture (fine — the loop suppresses EC and uses `ConfigureAwait(false)`). Covered by
-    `AsyncAutoResetEventTests` (unit + edge-gated 1M lost-wakeup stress + a per-cycle alloc guard);
-    don't regress it.
-    - **Claim-reset-to-null invariant:** every `Set` is delivered as either a **latch** or a
-      **schedule** — never dropped. When `Set` claims a registered waiter it CASes `_continuation` back
-      to **`null`** (not `s_signaled`) before scheduling, so a concurrent/subsequent `Set` sees `null`
-      and latches a *fresh* `s_signaled` for the next cycle instead of collapsing into the one being
-      delivered (the earlier "leave `s_signaled` until `GetResult` resets it" form dropped that
-      concurrent setter's signal — a real lost-wakeup; `Second_Set_While_Claiming_A_Waiter_Survives_As_A_Latch`
-      guards it). Consequently `GetResult` must **not** touch `_continuation` (it can't tell a leftover
-      duplicate from a fresh concurrent latch). All transitions are `Interlocked.CompareExchange` —
-      **no blind `Volatile.Write`** (weak-memory-safe). This fixes signal-*drop*; it does **not** fix a
-      signal that's never *sent* — that's the StoreLoad fence work above, in `SpRingCore`.
+  - `AsyncAutoResetEvent` is a lock-free single-waiter event; its invariants live in its XML doc
+    (`Internal/AsyncAutoResetEvent.cs`). Regression net: `AsyncAutoResetEventTests`.
+
+## Dispose / shutdown
+
+`SpRingCore.Shutdown` (and `MpRingCore.Dispose`, same rules) stops the worker, waits up to 1 s for the
+consumer, and only then frees the consumer's wait event. `_spaceEvt` is deliberately never disposed: a
+producer that Dispose just woke may still `Reset` it. Don't go back to ignoring the wait's result:
+
+- **Never started:** resolve `Completion` there; no consumer exists to do it.
+- **Consumer didn't exit:** fault `Completion` with a `TimeoutException`, leave the handles alone, return
+  false. The keyed workers then keep their map: the consumer may still read it.
+- **On the worker thread** (Dispose inside a handler): no self-join.
+
+Regression net: the `Dispose_*` tests in `DispatchWorkerContractTests`.
 
 ## DEBUG-only producer overlap guard
 
@@ -275,10 +286,37 @@ key's stable cell via the handler's `Coalesce`; the worker thread takes-and-rese
 consumer it re-delivers each key once per batch — ~76–106× slower than this cell-map worker, which
 conflates globally. Don't reintroduce it.)
 
+## MpWorker (multi-producer) — invariants
+
+`MpWorker<T, THandler>` owns an `MpRingCore<T>`, a separate core (not `SpRingCore`): the Disruptor
+multi-producer sequencer. The full write-up, including both signaling proofs, is the `MpRingCore` XML
+doc. Things to not get wrong:
+
+- **Claim only after the space check.** A producer CASes `Tail` from `t` to `t + n` only once `[t, t + n)`
+  is free, so a claimed range is never waited on and is published within a slot copy. Don't switch to
+  fetch-add claims (faster, measured) without a new plan for waiting while holding a claim and for the
+  close protocol.
+- **One published mark per claim.** The producer stores the claim's end into the mark of the claim's
+  first slot. The consumer stands at a claim start and takes the claim once that mark is past its head.
+  Marks are `long`: a slot that is rarely a claim start keeps its old mark, and 32 bits could alias.
+- **The consumer reads `Tail` only on its way to a park.** The hot path follows marks.
+- **Close on complete.** The drained consumer CASes `Tail` from its head to a negative mark; a racing
+  claim either lands first (drained) or sees the mark (returns false). `TryComplete` is a CAS (one winner).
+- **Producer wake is gated on `WakeAt`** (the lowest `Head` a parked producer needs), under `_spaceGate`.
+  The consumer takes the gate only when that space exists, not per release step.
+- **Lost claim CAS → `SpinWait(32)` backoff.** Only contended claims pay it (4 producers, single
+  dispatch: about 110 → 22–26 ns).
+- **A run is bounded:** it also ends after `Capacity` items and between claims when a batch end was requested.
+  Producers that outpace the handler would otherwise starve `OnBatchEnd` for good.
+- **`RequestBatchEnd`** sets its flag, then Sets the event unconditionally, like shutdown. The wait loop
+  reads the flag after every Reset and returns an empty claim (`end == head`), which `RunLoop` must accept.
+- Regression net: `MpWorkerTests` (contract fixture + multi-producer order, laps, wrap, close races,
+  parked producers with different needs, park churn).
+
 ## Naming
 
-`Sp` = single-producer (the part the caller must uphold); single-consumer is structural, so it's
-left out. Don't reintroduce the `Spsc` prefix.
+`Sp` = single-producer (the part the caller must uphold); `Mp` = multi-producer. Single-consumer is
+structural, so it's left out. Don't reintroduce the `Spsc` prefix.
 
 ## Tests & conventions
 
@@ -293,7 +331,7 @@ left out. Don't reintroduce the `Spsc` prefix.
 
 ## Verify
 
-- `dotnet build -c Release` → net9.0 + net10.0, 0 warnings (warnings-as-errors).
+- `dotnet build -c Release` → net10.0 + net11.0, 0 warnings (warnings-as-errors).
 - `dotnet test -c Release` → full suite (guard compiled out).
 - `dotnet test -c Debug` → includes the overlap-guard test.
 - `dotnet run -c Release --project benchmarks/Nanov.HighPerformance.Benchmarks -- --filter '*SpWorker*'`.

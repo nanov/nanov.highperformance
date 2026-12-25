@@ -22,7 +22,6 @@ public sealed class LongRef {
 /// </summary>
 public sealed class Accumulator {
 	public long Sum;
-	public long Count;
 	public bool Pinned;
 	public readonly long[] LastByKey;
 

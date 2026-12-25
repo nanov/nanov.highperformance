@@ -1,7 +1,7 @@
 namespace Nanov.HighPerformance.Threading.Workers;
 
 /// <summary>
-///   Non-generic, read-only view of an SPSC worker's ring buffer, surfaced for telemetry. Lets a
+///   Non-generic, read-only view of a worker's ring buffer, surfaced for telemetry. Lets a
 ///   gauge sample queue depth and capacity without knowing the worker's generic item type. Every
 ///   worker in the family implements it.
 /// </summary>

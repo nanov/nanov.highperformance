@@ -13,7 +13,7 @@ using Nanov.HighPerformance.Threading.Workers.PerfTests.Support;
 ///   Runs a throughput test N times, collecting per-run ops/sec and GC counts, prints each run, and
 ///   optionally writes an HTML report + appends to a daily CSV. Ported from Disruptor-net.
 /// </summary>
-public sealed class ThroughputTestSession : IDisposable {
+public sealed class ThroughputTestSession {
 	private readonly IThroughputTest _test;
 	private readonly ProgramOptions _options;
 	private readonly string _resultDirectoryPath;
@@ -53,8 +53,7 @@ public sealed class ThroughputTestSession : IDisposable {
 					totalOperations, context.ElapsedTime,
 					GC.CollectionCount(0) - beforeGen0,
 					GC.CollectionCount(1) - beforeGen1,
-					GC.CollectionCount(2) - beforeGen2,
-					context);
+					GC.CollectionCount(2) - beforeGen2);
 			}
 			catch (Exception ex) {
 				result = new ThroughputTestSessionResult(ex);
@@ -98,23 +97,15 @@ public sealed class ThroughputTestSession : IDisposable {
 			.AppendLine("UTC time: " + DateTime.UtcNow)
 			.AppendLine("<h2>Host configuration</h2>");
 		spec.AppendHtml(sb);
-		if (spec.PhysicalCoreCount < 2)
-			sb.AppendLine("<b><font color='red'>These tests want at least 2 physical cores.</font></b><br>");
-
 		sb.AppendLine("<h2>Test configuration</h2>")
 			.AppendLine("Test: " + _test.GetType().FullName + "<br>")
 			.AppendLine("Runs: " + _options.RunCountForThroughputTest + "<br>")
 			.AppendLine("<h2>Detailed test results</h2>")
 			.AppendLine("<table border=\"1\">")
-			.AppendLine("<tr><td>Run</td><td>Ops/sec</td><td>Duration (ms)</td><td># GC (0-1-2)</td><td>Batch %</td><td>Avg Batch Size</td></tr>");
+			.AppendLine("<tr><td>Run</td><td>Ops/sec</td><td>Duration (ms)</td><td># GC (0-1-2)</td></tr>");
 		for (var i = 0; i < results.Count; i++)
 			results[i].AppendDetailedHtmlReport(i, sb);
 		sb.AppendLine("</table></body></html>");
 		return sb.ToString();
-	}
-
-	public void Dispose() {
-		if (_test is IDisposable disposable)
-			disposable.Dispose();
 	}
 }

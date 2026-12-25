@@ -5,6 +5,12 @@ using Nanov.HighPerformance.Threading.Workers;
 using NUnit.Framework;
 
 [TestFixture]
+public class CoalescingSpWorkerContractTests : KeyedWorkerContractTests {
+	protected override IKeyedRecorder Create(int capacity, Action<int>? hook = null) =>
+		new CoalescingSpWorkerTests.Rec(capacity, hook);
+}
+
+[TestFixture]
 public class CoalescingSpWorkerTests {
 	// Value-type current: a delta on dispatch, a running total in the cell.
 	private struct Tally {
@@ -50,7 +56,7 @@ public class CoalescingSpWorkerTests {
 		}
 	}
 
-	private sealed class Rec : IDisposable {
+	internal sealed class Rec : IKeyedRecorder {
 		private readonly CoalescingSpWorker<int, Tally, SumHandler> _worker;
 		private readonly AccState _state = new();
 
@@ -58,6 +64,11 @@ public class CoalescingSpWorkerTests {
 			_worker = new CoalescingSpWorker<int, Tally, SumHandler>(new SumHandler(_state, hook), capacity);
 
 		public Dictionary<int, long> Totals => _state.Totals;
+
+		public List<(int Key, long Value)> Delivered {
+			get { lock (_state.Totals) return _state.Totals.Select(t => (t.Key, t.Value)).ToList(); }
+		}
+
 		public List<Exception> Errors => _state.Errors;
 		public List<Exception?> CompletedWith => _state.CompletedWith;
 		public int Handles {
@@ -67,7 +78,8 @@ public class CoalescingSpWorkerTests {
 
 		public void Start(CancellationToken ct = default) => _worker.Start(ct);
 		public bool Dispatch(int key, long delta) => _worker.Dispatch(key, new Tally { Sum = delta });
-		public bool TryComplete(Exception? ex = null) => _worker.TryComplete(ex);
+		bool IKeyedRecorder.Dispatch(int key, int value) => Dispatch(key, value);
+		public bool TryComplete(Exception? exception = null) => _worker.TryComplete(exception);
 		public void Dispose() => _worker.Dispose();
 	}
 
@@ -159,61 +171,6 @@ public class CoalescingSpWorkerTests {
 		for (var k = 0; k < keys; k++)
 			Assert.That(w.Totals[k], Is.EqualTo(sent[k]),
 				$"key {k}: delivered {w.Totals.GetValueOrDefault(k)} != sent {sent[k]} (lost or double-counted)");
-	}
-
-	[Test]
-	public void TryComplete_Drains_And_Completes_Normally() {
-		using var w = new Rec(16);
-		w.Start();
-		for (var i = 0; i < 40; i++) w.Dispatch(i, 1);
-		Assert.That(w.TryComplete(), Is.True);
-		Assert.That(w.Completion.Wait(2000), Is.True);
-		Assert.That(w.Totals.Values.Sum(), Is.EqualTo(40));
-		Assert.That(w.CompletedWith, Has.Count.EqualTo(1));
-		Assert.That(w.CompletedWith[0], Is.Null);
-	}
-
-	[Test]
-	public void Dispatch_After_Complete_Returns_False() {
-		using var w = new Rec(8);
-		w.Start();
-		w.TryComplete();
-		Assert.That(w.Completion.Wait(2000), Is.True);
-		Assert.That(w.Dispatch(123, 1), Is.False);
-	}
-
-	[Test]
-	public void Handler_Exception_Is_Reported_To_OnError_And_Worker_Continues() {
-		using var w = new Rec(8, hook: k => {
-			if (k == 2) throw new InvalidOperationException("boom");
-		});
-		w.Start();
-		for (var i = 0; i < 5; i++) w.Dispatch(i, 1);
-		w.TryComplete();
-		Assert.That(w.Completion.Wait(2000), Is.True);
-		Assert.That(w.Errors, Has.Count.EqualTo(1));
-		Assert.That(w.Errors[0], Is.InstanceOf<InvalidOperationException>());
-		Assert.That(w.Totals.ContainsKey(0) && w.Totals.ContainsKey(4), Is.True);
-	}
-
-	[Test]
-	public void Cancellation_Stops_And_Completion_Is_Cancelled() {
-		using var w = new Rec(16, hook: _ => Thread.Sleep(5));
-		using var cts = new CancellationTokenSource();
-		w.Start(cts.Token);
-		for (var i = 0; i < 200; i++) w.Dispatch(i % 4, 1);
-		Thread.Sleep(50);
-		cts.Cancel();
-		var agg = Assert.Throws<AggregateException>(() => w.Completion.Wait(2000));
-		Assert.That(agg!.InnerException, Is.InstanceOf<OperationCanceledException>());
-	}
-
-	[Test]
-	public void Dispose_Is_Idempotent() {
-		var w = new Rec(8);
-		w.Start();
-		w.Dispose();
-		Assert.DoesNotThrow(() => w.Dispose());
 	}
 
 	// TValue is a REFERENCE type — proves the dropped `where TValue : struct` constraint. default(TValue)

@@ -11,7 +11,7 @@ using Nanov.HighPerformance.Threading.Workers.PerfTests.Support;
 ///   Runs a latency test N times, collecting per-run HdrHistograms + GC counts, prints percentile
 ///   summaries, and optionally writes an HTML report + appends to a daily CSV. Ported from Disruptor-net.
 /// </summary>
-public sealed class LatencyTestSession : IDisposable {
+public sealed class LatencyTestSession {
 	private readonly ILatencyTest _test;
 	private readonly ProgramOptions _options;
 	private readonly string _resultDirectoryPath;
@@ -108,10 +108,5 @@ public sealed class LatencyTestSession : IDisposable {
 			results[i].AppendDetailedHtmlReport(i, sb);
 		sb.AppendLine("</table></body></html>");
 		return sb.ToString();
-	}
-
-	public void Dispose() {
-		if (_test is IDisposable disposable)
-			disposable.Dispose();
 	}
 }

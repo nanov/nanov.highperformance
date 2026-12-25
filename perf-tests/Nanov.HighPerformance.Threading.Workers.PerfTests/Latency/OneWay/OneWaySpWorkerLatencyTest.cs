@@ -58,6 +58,7 @@ public sealed class OneWaySpWorkerLatencyTest : ILatencyTest {
 	}
 
 	private struct Handler : IWorkerHandler<long> {
+		public void OnBatchEnd() { }
 		private readonly LongHistogram _histogram;
 		private readonly ManualResetEventSlim _completed;
 		private readonly int? _cpu;

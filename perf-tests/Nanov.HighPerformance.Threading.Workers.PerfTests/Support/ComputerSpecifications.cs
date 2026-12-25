@@ -7,15 +7,10 @@ using System.Text;
 
 /// <summary>
 ///   Host / runtime description for the report header. Dependency-free version (Disruptor-net uses
-///   Hardware.Info for physical-core counts; here we report logical processors and let the OS layer
-///   fill in the rest). Physical-core detection is best-effort and may be unknown.
+///   Hardware.Info for physical-core counts; here we report logical processors only).
 /// </summary>
 public sealed class ComputerSpecifications {
 	public static ComputerSpecifications GetCurrent() => new();
-
-	// Without a hardware-info dependency we can't reliably split physical vs logical cores; assume the
-	// logical count as a lower bound for the "enough cores?" warning.
-	public int PhysicalCoreCount => Environment.ProcessorCount;
 
 	public override string ToString() {
 		var sb = new StringBuilder();

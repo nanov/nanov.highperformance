@@ -43,6 +43,7 @@ public sealed class Box {
 // --- copy-based handlers ------------------------------------------------------------------------
 
 public readonly struct ValueSumHandler : IWorkerHandler<ValueMsg> {
+	public void OnBatchEnd() { }
 	private readonly Box _box;
 	public ValueSumHandler(Box box) => _box = box;
 	public void Handle(ValueMsg item) => _box.Sum += item.Key;
@@ -51,6 +52,7 @@ public readonly struct ValueSumHandler : IWorkerHandler<ValueMsg> {
 }
 
 public readonly struct RefSumHandler : IWorkerHandler<RefMsg> {
+	public void OnBatchEnd() { }
 	private readonly Box _box;
 	public RefSumHandler(Box box) => _box = box;
 	public void Handle(RefMsg item) => _box.Sum += item.Key;

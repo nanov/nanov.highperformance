@@ -25,8 +25,7 @@ public static class Program {
 			var test = (IThroughputTest)CreateTest(perfTestType, options);
 			if (!ValidateTest(test.RequiredProcessorCount, options))
 				return;
-			using var session = new ThroughputTestSession(test, options, outputDirectoryPath);
-			session.Execute();
+			new ThroughputTestSession(test, options, outputDirectoryPath).Execute();
 			return;
 		}
 
@@ -34,8 +33,7 @@ public static class Program {
 			var test = (ILatencyTest)CreateTest(perfTestType, options);
 			if (!ValidateTest(test.RequiredProcessorCount, options))
 				return;
-			using var session = new LatencyTestSession(test, options, outputDirectoryPath);
-			session.Execute();
+			new LatencyTestSession(test, options, outputDirectoryPath).Execute();
 			return;
 		}
 

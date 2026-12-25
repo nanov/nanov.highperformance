@@ -5,13 +5,13 @@
 # Nanov.HighPerformance
 
 High-performance, low-allocation concurrency building blocks for .NET — zero per-message allocation,
-lock-free where it counts, AOT-compatible. Targets **net9.0** and **net10.0**.
+lock-free where it counts, AOT-compatible. Targets **net10.0** and **net11.0**.
 
 The repository is organized as focused, independently-packaged libraries. Today there is one:
 
 | Library | Package | What it is |
 | --- | --- | --- |
-| **[Threading.Workers](src/Nanov.HighPerformance.Threading.Workers/README.md)** | `Nanov.HighPerformance.Threading.Workers` | The **SPSC worker family** — bounded-mailbox actors / pipeline stages backed by a power-of-two ring buffer. Sync & async, copy & zero-copy, plus key-conflating (last-wins) and key-coalescing (exactly-once) workers. |
+| **[Threading.Workers](src/Nanov.HighPerformance.Threading.Workers/README.md)** | `Nanov.HighPerformance.Threading.Workers` | The **SPSC worker family** — bounded-mailbox actors / pipeline stages backed by a power-of-two ring buffer. Sync & async, copy & zero-copy, plus key-conflating (last-wins), key-coalescing (exactly-once) and multi-producer workers. |
 
 → **See the [Threading.Workers README](src/Nanov.HighPerformance.Threading.Workers/README.md)** for the
 full API, semantics, usage, and performance notes.
@@ -31,7 +31,7 @@ full API, semantics, usage, and performance notes.
 # Build for both target frameworks
 dotnet build -c Release
 
-# Run the test suite (net9.0 + net10.0)
+# Run the test suite (net10.0 + net11.0)
 dotnet test -c Release
 
 # Run benchmarks (Release only)

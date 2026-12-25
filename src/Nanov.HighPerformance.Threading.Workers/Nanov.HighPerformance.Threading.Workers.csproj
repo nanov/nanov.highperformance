@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <TargetFrameworks>net9.0;net10.0</TargetFrameworks>
+    <TargetFrameworks>net10.0;net11.0</TargetFrameworks>
     <RootNamespace>Nanov.HighPerformance.Threading.Workers</RootNamespace>
     <AssemblyName>Nanov.HighPerformance.Threading.Workers</AssemblyName>
     <IsAotCompatible>true</IsAotCompatible>
@@ -11,8 +11,8 @@
   <!-- NuGet packaging -->
   <PropertyGroup>
     <PackageId>Nanov.HighPerformance.Threading.Workers</PackageId>
-    <Description>The SPSC worker family for .NET — bounded-mailbox actors / pipeline stages backed by a power-of-two ring buffer: sync and async, copy and zero-copy, plus key-conflating (last-wins) and key-coalescing (exactly-once) workers. Zero per-message allocation, blocking backpressure, drain-on-complete, cancellation.</Description>
-    <PackageTags>high-performance;low-allocation;concurrency;spsc;ring-buffer;worker;actor;channel;lock-free;zero-alloc;conflation;coalescing</PackageTags>
+    <Description>The SPSC worker family for .NET — bounded-mailbox actors / pipeline stages backed by a power-of-two ring buffer: sync and async, copy and zero-copy, plus key-conflating (last-wins), key-coalescing (exactly-once) and multi-producer workers. Zero per-message allocation, blocking backpressure, drain-on-complete, cancellation.</Description>
+    <PackageTags>high-performance;low-allocation;concurrency;spsc;mpsc;ring-buffer;worker;actor;channel;lock-free;zero-alloc;conflation;coalescing</PackageTags>
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <IncludeSymbols>true</IncludeSymbols>
     <SymbolPackageFormat>snupkg</SymbolPackageFormat>
@@ -25,6 +25,8 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="Nanov.HighPerformance.Tests" />
+    <!-- SpWorker.Core. The two packages must ship in lockstep. -->
+    <InternalsVisibleTo Include="Nanov.HighPerformance.Actors" />
   </ItemGroup>
 
 </Project>

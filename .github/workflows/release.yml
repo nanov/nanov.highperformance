@@ -11,7 +11,7 @@ on:
         options: [prerelease, official]
         default: prerelease
       release_type:
-        description: "Semver part to bump (applies when bumping from an official release; ignored when continuing/finalizing a prerelease, or when there is no prior release)"
+        description: "Semver part to bump (applies when bumping from an official release; ignored when continuing/finalizing a prerelease, when there is no prior release, or when VersionPrefix in Directory.Build.props is already ahead)"
         type: choice
         options: [patch, minor, major]
         default: patch
@@ -44,8 +44,8 @@ jobs:
         uses: actions/setup-dotnet@v4
         with:
           dotnet-version: |
-            9.0.x
             10.0.x
+            11.0.x
 
       - name: Compute version
         id: ver
@@ -73,7 +73,9 @@ jobs:
           -p:VersionSuffix=${{ steps.ver.outputs.version_suffix }}
 
       - name: Test
-        run: dotnet test -c Release --no-build --verbosity normal
+        # The Actors library isn't packed, and its tests are timing-sensitive on small runners, so they don't
+        # gate the Workers release. CI runs them.
+        run: dotnet test -c Release --no-build --verbosity normal --filter "FullyQualifiedName!~Tests.Actors"
 
       - name: Pack
         run: >

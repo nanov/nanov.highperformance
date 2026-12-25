@@ -28,16 +28,16 @@ public sealed class AsyncValueSpWorker<T, THandler> : IDisposable, IWorkerQueue
 		_core = new SpRingCore<T>(capacity, MakeCleaner()); // ThreadPool-async mode — no dedicated thread
 	}
 
-	// Bridge for HandleScope.Release → SpRingCore.ClearSlot to reach this worker's strongly-typed handler
-	// without the (THandler-erased) core/scope naming THandler. The trampoline is a static method on this
-	// closed generic, so it can name THandler; the holder (this) is a GC-tracked object, so nothing is a
-	// raw pointer into the heap. _handler.Clear runs in-place on the field (state persists, devirtualized).
+	// see SlotCleaner<T>
 	private unsafe SlotCleaner<T> MakeCleaner() => new(this, &ClearTrampoline);
 
 	private static void ClearTrampoline(object holder, ref T slot) =>
 		Unsafe.As<AsyncValueSpWorker<T, THandler>>(holder)._handler.Clear(ref slot);
 
-	/// <summary>Completes when the worker has drained and exited.</summary>
+	/// <summary>
+	///   Completes when the worker has drained and exited. Cancelled by <see cref="Dispose" /> or the start
+	///   token; faulted if Dispose gave up on a stuck handler.
+	/// </summary>
 	public Task Completion => _core.Completion;
 
 	/// <summary>Approximate items currently queued (<c>Tail − Head</c>). Lock-free, racy by a few.</summary>
@@ -57,7 +57,8 @@ public sealed class AsyncValueSpWorker<T, THandler> : IDisposable, IWorkerQueue
 	}
 
 	/// <summary>
-	///   Signal that no more items will be dispatched. The worker drains remaining items and then
+	///   Signal that no more items will be dispatched. Call it on the producer side, after the last
+	///   dispatch: a dispatch racing it from another thread may be accepted and then not handled. The worker drains remaining items and then
 	///   exits. Optionally pass an exception to fault <see cref="Completion" />. Returns false if
 	///   already completing.
 	/// </summary>

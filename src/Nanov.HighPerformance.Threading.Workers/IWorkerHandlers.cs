@@ -17,6 +17,17 @@ public interface IWorkerHandler<in T> {
 	void Handle(T item);
 
 	/// <summary>
+	///   Invoked on the worker thread after the last item of each run: the worker has handled everything that
+	///   was available when it last looked and is about to look again (and wait, if nothing new arrived).
+	///   The place for a stage to flush what it batched downstream (e.g. <c>Flush()</c> after
+	///   <c>DispatchDeferred</c>): every handled item is followed by a batch end before the worker waits, so
+	///   nothing is stranded. <see cref="MpWorker{T, THandler}" /> also ends a run early when its ring never
+	///   runs dry, and may call this without any item (<c>RequestBatchEnd</c>). Leave empty if not needed; the call inlines away. Exceptions go to
+	///   <see cref="OnError" />.
+	/// </summary>
+	void OnBatchEnd();
+
+	/// <summary>
 	///   Invoked when <see cref="Handle" /> throws. Always synchronous. The worker swallows the
 	///   exception after this returns and continues with the next item.
 	/// </summary>
@@ -25,7 +36,7 @@ public interface IWorkerHandler<in T> {
 	/// <summary>
 	///   Invoked once after the worker has drained and is about to exit. <paramref name="error" />
 	///   is <see langword="null" /> for normal completion, an <see cref="OperationCanceledException" />
-	///   for cancellation, or the exception passed to <c>TryComplete</c>. Use it to propagate
+	///   for a hard stop (cancellation or <c>Dispose</c>), or the exception passed to <c>TryComplete</c>. Use it to propagate
 	///   completion to a downstream stage in a pipeline.
 	/// </summary>
 	void OnCompleted(Exception? error);

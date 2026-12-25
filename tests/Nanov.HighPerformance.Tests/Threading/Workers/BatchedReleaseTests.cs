@@ -18,6 +18,7 @@ public class BatchedReleaseTests {
 	}
 
 	private readonly struct HookHandler : IWorkerHandler<int> {
+		public void OnBatchEnd() { }
 		private readonly HookState _state;
 
 		public HookHandler(HookState state) => _state = state;
@@ -67,6 +68,60 @@ public class BatchedReleaseTests {
 		w.TryComplete();
 		WorkerTestUtil.AwaitCompletionOrStall(w.Completion, () => Volatile.Read(ref state.Processed), 18);
 		Assert.That(Volatile.Read(ref state.Processed), Is.EqualTo(18));
+	}
+
+	// Batched release: a producer parked on a full ring is NOT released per item, only at the worker's
+	// normal flush (every 4 items here). The ring is filled and the producer parked before Start, so the
+	// worker drains one run of 16 with the parked flag up from its first item: Eager would free a slot
+	// before item 0's handler. Gated in item 2 (3 slots pending) nothing is free yet; in item 3 the step
+	// has published 4 slots, well before the run end.
+	[Test]
+	public void Batched_Release_Frees_A_Parked_Producer_At_The_Next_Flush() {
+		using var beforeFlush = new ManualResetEventSlim(false);
+		using var gate = new ManualResetEventSlim(false);
+		using var finish = new ManualResetEventSlim(false);
+		var state = new HookState {
+			Hook = i => {
+				if (i == 2) {
+					beforeFlush.Set();
+					gate.Wait();
+				} else if (i == 3) {
+					finish.Wait();
+				}
+			}
+		};
+		using var w = new SpWorker<int, HookHandler>(new HookHandler(state), 16, release: ProducerRelease.Batched);
+		for (var i = 0; i < 16; i++) Assert.That(w.Dispatch(i), Is.True);
+
+		var accepted = 0;
+		var producer = Task.Run(() => {
+			for (var i = 16; i < 100; i++) {
+				if (!w.Dispatch(i)) return false;
+				Interlocked.Increment(ref accepted);
+			}
+
+			return true;
+		});
+		try {
+			Assert.That(producer.Wait(50), Is.False, "producer should be parked on the full ring");
+			w.Start();
+			Assert.That(beforeFlush.Wait(2000), Is.True);
+			Assert.That(producer.Wait(50), Is.False);
+			Assert.That(Volatile.Read(ref accepted), Is.Zero, "no per-item release for the parked producer");
+
+			gate.Set();
+			WorkerTestUtil.AwaitProgress(() => Volatile.Read(ref accepted), 4);
+		} finally {
+			gate.Set();
+			finish.Set();
+		}
+
+		Assert.That(producer.Wait(5000), Is.True, "the next batch flush must release the producer");
+		Assert.That(producer.Result, Is.True);
+
+		w.TryComplete();
+		WorkerTestUtil.AwaitCompletionOrStall(w.Completion, () => Volatile.Read(ref state.Processed), 100);
+		Assert.That(Volatile.Read(ref state.Processed), Is.EqualTo(100));
 	}
 
 	// Soft-complete fired while the consumer is mid-run (intermittent stalls keep releases batched)

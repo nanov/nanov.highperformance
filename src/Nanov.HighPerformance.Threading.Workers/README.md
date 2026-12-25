@@ -1,8 +1,8 @@
 # Nanov.HighPerformance.Threading.Workers
 
-The **SPSC worker family** — bounded-mailbox actors / pipeline stages backed by a power-of-two ring
+The **SPSC worker family**, plus a multi-producer worker — bounded-mailbox actors / pipeline stages backed by a power-of-two ring
 buffer, with **zero per-message allocation**, blocking backpressure, drain-on-complete, and
-cancellation. Six workers in one assembly:
+cancellation. Seven workers in one assembly:
 
 | Worker | Shape | One-liner |
 | --- | --- | --- |
@@ -12,18 +12,16 @@ cancellation. Six workers in one assembly:
 | `AsyncValueSpWorker` | FIFO, async, zero-copy | zero-copy struct mailbox, async handler |
 | `ConflationSpWorker` | keyed, **last-wins** | latest value per key (skip stale) |
 | `CoalescingSpWorker` | keyed, **exactly-once** | fold/sum per key (no loss, no double) |
+| `MpWorker` | FIFO, sync, copy, **multi-producer** | `SpWorker` for any number of producer threads |
 
-Targets **net9.0** and **net10.0**. AOT-compatible, `unsafe`-enabled, zero-allocation on hot paths.
+Targets **net10.0** and **net11.0**. AOT-compatible, `unsafe`-enabled, zero-allocation on hot paths.
 
 ---
 
 ## SpWorker — single-producer, dedicated-thread ring-buffer workers
 
 An `SpWorker` is, in effect, *a bounded `Channel<T>` whose single consumer is a dedicated thread
-running your handler* — a bounded-mailbox actor / pipeline stage. A producer hands items to the
-worker; one dedicated background thread pulls them in FIFO order and invokes your handler. Backed
-by a power-of-two ring buffer with edge-triggered `ManualResetEventSlim` signaling: **zero
-per-message allocation**, blocking backpressure, drain-on-complete, and cancellation.
+running your handler*, invoked in FIFO order; each side signals the other only when it is parked.
 
 ### The contract
 
@@ -72,11 +70,13 @@ e.g. `AsyncSpWorker_Ref` measures 103 KB/op vs 1.5 KB/op for the pooled variant 
 
 ### Handler interface
 
-Every handler has three members; `OnError` is **always synchronous** (even on the async workers):
+Every handler has these members, and the sync copy handler (`IWorkerHandler<T>`) also has
+`OnBatchEnd`; `OnError` is **always synchronous** (even on the async workers):
 
 ```csharp
 public interface IWorkerHandler<in T> {
   void Handle(T item);              // FIFO, on the worker thread
+  void OnBatchEnd();                // end of a run of items: flush what you buffered; may be empty
   void OnError(Exception error);    // Handle threw — sync; worker continues to the next item
   void OnCompleted(Exception? error); // drained & exiting; null = normal, else cancel/fault
 }
@@ -90,6 +90,7 @@ The async variants use `ValueTask HandleAsync(T, CancellationToken)` and
 ```csharp
 readonly struct PrintHandler : IWorkerHandler<int> {
   public void Handle(int item) => Console.WriteLine(item);
+  public void OnBatchEnd() { } // end of each run, e.g. to flush a downstream stage
   public void OnError(Exception e) { /* log */ }
   public void OnCompleted(Exception? e) { }
 }
@@ -103,6 +104,41 @@ for (var i = 0; i < 1000; i++)
 worker.TryComplete();          // no more items; drain then exit
 await worker.Completion;       // resolves when drained (or faults / cancels)
 ```
+
+### Batching and back-pressure (`SpWorker`)
+
+`Dispatch` publishes every item on its own. A producer that reads its input in batches (a Kafka poll,
+a socket read) should stage items and publish once per batch:
+
+```csharp
+foreach (var record in batch)
+  worker.DispatchDeferred(record); // staged; auto-published every min(32, capacity/4) items
+worker.Flush();                     // end of batch: one publish, one wake
+```
+
+`Flush` is required at the end of every batch: staged items are invisible to the worker until then.
+A plain `Dispatch` publishes staged items first, so order holds.
+
+A producer that feeds several workers should check `HasRoom()` before a send that could block, and
+flush what it staged for the other workers first. Otherwise those workers sit idle, with items in their
+own rings, for as long as it waits on the full one:
+
+```csharp
+if (!workers[w].HasRoom())
+  foreach (var other in workers) other.Flush();
+workers[w].DispatchDeferred(item);
+```
+
+Constructor options that tune the worker side for throughput:
+
+| Option | Default | Effect |
+| --- | --- | --- |
+| `release` | `ProducerRelease.Eager` | `Eager` frees slots after every item once the producer has waited on a full ring for its first spin phase (about 40 µs), so its wait is that plus one handler at most; a shorter wait ends at the worker's normal release step. `Batched` frees them only at the normal pace, so a saturated producer and worker exchange slots in chunks instead of one at a time. |
+| `releaseEvery` | `min(32, capacity/4)` | How many items the worker handles between publishing freed slots (it always publishes at the end of a run). Larger steps mean fewer cross-core writes. |
+
+For a saturated pipeline, `Batched` with a large `releaseEvery` (about half the capacity) measured up to
+2× faster than the defaults at 8 workers. The defaults favor a producer that waits as little as
+possible.
 
 ### Usage — zero-copy scope (value)
 
@@ -141,14 +177,17 @@ For `AsyncValueSpWorker`, the handler must **not** be `async` (a `ref struct` ca
   (drops pending items); `Completion` resolves as `OperationCanceledException`.
 - `TryComplete(Exception? = null)` — soft stop: drain remaining items, then exit. A non-null
   exception faults `Completion`. Returns false if already completing.
-- `Dispose()` — hard stop: drop pending items, join the thread (1s), release events.
+- `Dispose()` — hard stop: drop pending items, wait up to 1 s for the worker to exit. `Completion` is
+  then **cancelled** (awaiting it throws), unless the worker had already completed or `TryComplete` was
+  given an exception. If a handler is stuck and the worker can't exit, `Completion` faults with a
+  `TimeoutException`. Don't call it inside an *async* handler: it would wait that second for itself.
 - `Completion` (`Task`) — resolves once the worker has drained and exited.
 - **Hard stop drops** queued items; **soft complete drains** them.
 
 ### Errors
 
 A throwing `Handle`/`HandleAsync` is reported to the handler's synchronous `OnError` and the worker
-**continues** with the next item. `OnCompleted`/`OnCompletedAsync` runs once on exit (use it to
+**continues** with the next item. `OnCompleted`/`OnCompletedAsync` runs once when a started worker exits (use it to
 propagate completion to a downstream stage in a pipeline).
 
 ### Telemetry
@@ -158,12 +197,9 @@ All workers implement `IWorkerQueue` — `QueuedApprox` (≈ `Tail − Head`, lo
 
 ### Performance notes
 
-- Zero per-message allocation after construction (the ring is allocated once).
-- Devirtualized struct handlers; the producer/consumer fast paths are inlined, the cold parking
-  loops are not (fast/slow split).
-- Composition over an internal `SpRingCore<T>` — the cores are not part of the public API; only the
-  six workers, their handler interfaces, `PublishScope<T>`/`HandleScope<T>`, and `IWorkerQueue`
-  are public.
+- The ring is allocated once, at construction.
+- Struct handlers are devirtualized; the producer/consumer fast paths are inlined, the cold parking
+  loops are not.
 
 ---
 
@@ -177,12 +213,6 @@ stranded newer value. This is a conflation queue (LMAX/Aeron territory): exactly
 "latest price per instrument", "newest state per entity", or any feed where a slow consumer should skip
 stale updates rather than fall behind. (For *combining* per key — sum/merge with exactly-once — use
 `CoalescingSpWorker`.)
-
-It is the **last-wins twin of `CoalescingSpWorker`** and shares its two structures: a producer-private
-map of stable per-key cells plus a `SpRingCore<int>` ring carrying dirty cell indices. The producer
-overwrites a key's cell value (a single atomic reference write) and flips a 3-state presence flag; the
-consumer drains the dirty ring, reading the latest value per cell. No bespoke core, no value-carrying
-override ring.
 
 ### Contract & constraints
 
@@ -239,7 +269,6 @@ w.TryComplete();
 await w.Completion;
 ```
 
-Lifecycle, errors, and telemetry (`IWorkerQueue`) are identical to the rest of the family.
 Benchmarked against the idiomatic `ConcurrentDictionary`-latest + `Channel<key>` baseline it runs
 ~2–5× faster at ~0.4× the allocation, and at/below its coalescing twin on pure throughput.
 
@@ -323,6 +352,38 @@ Both share the same map + dirty-ring infrastructure; conflation is the slimmer l
 specialization. Lifecycle, errors, and telemetry are identical across the whole family.
 
 ---
+
+## MpWorker — multi-producer, single-consumer
+
+`MpWorker<T, THandler>` takes the same `IWorkerHandler<T>` as `SpWorker`, but any number of threads may
+call `Dispatch` and `DispatchBatch` at once. Each call claims its slots with one CAS (one slot, or the
+whole batch), copies the items in and publishes them with one store; the worker thread hands them to
+the handler in claim order.
+
+- **Order:** each producer's items stay in order, and a batch (up to `Capacity` items) is contiguous.
+  Items from different producers interleave.
+- **Back-pressure:** a producer blocks until its whole claim fits. A batch longer than the ring goes
+  in ring-sized runs.
+- **Completion:** `TryComplete` may race dispatches from any thread: each racing dispatch is either
+  handled or returns false. Exactly one `TryComplete` call returns true.
+- **Batch, don't drip:** `DispatchBatch` is the multi-producer counterpart of `DispatchDeferred` +
+  `Flush`; one claim per batch keeps the producers off each other's cache lines.
+- **Never waiting:** `TryDispatch` returns false instead of blocking when the ring is full (and, like
+  `Dispatch`, once completed or disposed).
+- **Waking the worker without an item:** `RequestBatchEnd` makes the worker thread call the handler's
+  `OnBatchEnd` soon, for a handler that also has work that doesn't come through the ring.
+
+```csharp
+using var worker = new MpWorker<Order, OrderHandler>(new OrderHandler(), capacity: 1024);
+worker.Start();
+
+// From any thread:
+worker.Dispatch(order);
+worker.DispatchBatch(batch.AsSpan(0, n));
+```
+
+`releaseEvery` (default `max(1, min(32, capacity / 4))`) is the worker's slot-release step. Larger steps
+help batch producers on a full ring; the default favours single `Dispatch`.
 
 ## License
 
