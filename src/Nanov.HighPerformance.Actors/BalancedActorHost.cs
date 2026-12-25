@@ -154,7 +154,6 @@ public sealed class BalancedActorHost<TKey, TMsg, TState, TActor> : IDisposable
 		for (var w = 0; w < _workers.Length; w++) {
 			while (_sides[w].Done - _sent[w] < 0) {
 				if (Environment.TickCount64 > deadline) return false;
-				_workers[w].Flush(); // moves backlog into the ring as it frees up
 				spin.SpinOnce(sleep1Threshold: -1);
 			}
 		}

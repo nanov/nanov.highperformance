@@ -19,7 +19,8 @@ using Nanov.HighPerformance.Threading.Workers;
 //  message. Every system does the same work per message: add to the key's total, check the marker flag.
 //
 //  Systems, same key → worker routing (ActorHost.WorkerOf):
-//    • RawSpWorkers   — floor: SpWorkers, state in a per-worker long[] indexed by key (no map).
+//    • RawSpWorkers   — floor: SpWorkers set up, staged and flushed exactly like the host's, state in a
+//                      per-worker long[] indexed by key (no map).
 //    • ActorHostBatched — TellDeferred per message + Flush every PollBatch messages: a bounded source poll.
 //                      Workers get runs instead of single messages. (Tell per message lost to it; see memory.md.)
 //  (An earlier run also had SpWorkers + Dictionary: within noise of the others, so the map isn't the cost.)
@@ -212,7 +213,9 @@ public class ActorHostBenchmarks {
 		Prepare();
 		_raw = new SpWorker<KeyedDeposit, RawHandler>[Workers];
 		for (var w = 0; w < Workers; w++) {
-			_raw[w] = new(new RawHandler(new long[Actors], _end), Capacity);
+			// Same release policy as ActorHost's workers.
+			_raw[w] = new(new RawHandler(new long[Actors], _end), Capacity, release: ProducerRelease.Batched,
+				releaseEvery: Capacity / 2);
 			_raw[w].Start();
 		}
 
@@ -234,13 +237,21 @@ public class ActorHostBenchmarks {
 		var target = _end.Seen + _endKeys.Length;
 		for (var i = 0; i < seq.Length; i++) {
 			var key = seq[i];
-			raw[route[key]].Dispatch(new(key, 1));
+			var worker = raw[route[key]];
+			if (!worker.HasRoom()) FlushAll(raw); // as ActorHost does before it waits on a full worker
+			worker.DispatchDeferred(new(key, 1));
+			if ((i & (PollBatch - 1)) == PollBatch - 1) FlushAll(raw);
 		}
 
+		FlushAll(raw);
 		foreach (var key in _endKeys)
 			raw[route[key]].Dispatch(new(key, 0, End: true));
 		_end.WaitFor(target);
 		return target;
+	}
+
+	private static void FlushAll(SpWorker<KeyedDeposit, RawHandler>[] workers) {
+		foreach (var w in workers) w.Flush();
 	}
 
 	private static void StopAll<THandler>(SpWorker<KeyedDeposit, THandler>[] workers)
