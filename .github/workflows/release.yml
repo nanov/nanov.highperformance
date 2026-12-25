@@ -11,7 +11,7 @@ on:
         options: [prerelease, official]
         default: prerelease
       release_type:
-        description: "Semver part to bump (applies when bumping from an official release; ignored when continuing/finalizing a prerelease, or when there is no prior release)"
+        description: "Semver part to bump (applies when bumping from an official release; ignored when continuing/finalizing a prerelease, when there is no prior release, or when VersionPrefix in Directory.Build.props is already ahead)"
         type: choice
         options: [patch, minor, major]
         default: patch

@@ -363,6 +363,10 @@ the handler in claim order.
   handled or returns false. Exactly one `TryComplete` call returns true.
 - **Batch, don't drip:** `DispatchBatch` is the multi-producer counterpart of `DispatchDeferred` +
   `Flush`; one claim per batch keeps the producers off each other's cache lines.
+- **Never waiting:** `TryDispatch` returns false instead of blocking when the ring is full (and, like
+  `Dispatch`, once completed or disposed).
+- **Waking the worker without an item:** `RequestBatchEnd` makes the worker thread call the handler's
+  `OnBatchEnd` soon, for a handler that also has work that doesn't come through the ring.
 
 ```csharp
 using var worker = new MpWorker<Order, OrderHandler>(new OrderHandler(), capacity: 1024);

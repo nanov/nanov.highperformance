@@ -13,7 +13,7 @@
   <!-- Central version management — the produced assembly / package version for every project.
        Bump VersionPrefix here; CI can append a prerelease label via VersionSuffix. -->
   <PropertyGroup>
-    <VersionPrefix>0.0.1</VersionPrefix>
+    <VersionPrefix>0.1.0</VersionPrefix>
     <VersionSuffix></VersionSuffix>
   </PropertyGroup>
 

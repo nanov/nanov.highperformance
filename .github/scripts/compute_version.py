@@ -9,6 +9,10 @@ Inputs (environment):
 The "last release" is the highest-semver GitHub release (official OR prerelease),
 by semver precedence — NOT by date. Rules:
 
+  either channel:
+    - props VersionPrefix ahead of the last release's base -> start from it (no bump). This is how to
+      move an unfinished prerelease line on, e.g. 0.0.1-preview.2 -> 0.1.0-preview.1.
+
   official:
     - no prior release        -> Directory.Build.props VersionPrefix (no bump)
     - last is a prerelease     -> finalize it: drop the suffix, keep the base (no bump)
@@ -103,6 +107,8 @@ def main():
 
 	if last is None:
 		base = props                                   # rule 3 — start from props
+	elif props > (last["major"], last["minor"], last["patch"]):
+		base = props                                   # moved on by hand in props
 	elif last["pre"] is not None:
 		base = (last["major"], last["minor"], last["patch"])  # continue / finalize the prerelease base
 	else:
