@@ -185,7 +185,8 @@ Regression net: `BatchedReleaseTests` (+ `SignalingStressTests` for the park chu
 ## Dispose / shutdown
 
 `SpRingCore.Shutdown` (and `MpRingCore.Dispose`, same rules) stops the worker, waits up to 1 s for the
-consumer, and only then frees the wait handles. Don't go back to ignoring the wait's result:
+consumer, and only then frees the consumer's wait event. `_spaceEvt` is deliberately never disposed: a
+producer that Dispose just woke may still `Reset` it. Don't go back to ignoring the wait's result:
 
 - **Never started:** resolve `Completion` there; no consumer exists to do it.
 - **Consumer didn't exit:** fault `Completion` with a `TimeoutException`, leave the handles alone, return
