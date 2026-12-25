@@ -168,10 +168,18 @@ internal sealed class MpRingCore<T> : IDisposable {
 		if (_disposed) return;
 		_disposed = true;
 		SignalStop();
-		// Free the event only once the consumer is gone: one still running (preempted past its _stop check)
-		// would otherwise hit ObjectDisposedException in Wait/Reset, unhandled on its own thread.
-		// Never started: no consumer to wait for (Join would throw ThreadStateException).
-		if ((_thread.ThreadState & ThreadState.Unstarted) != 0 || _thread.Join(1000)) _itemEvt.Dispose();
+		// As SpRingCore.Shutdown: never started, resolve Completion here; on the worker thread, don't wait for
+		// itself; a consumer that doesn't exit may still use the event, and must not look like a clean stop.
+		if ((_thread.ThreadState & ThreadState.Unstarted) != 0)
+			SetCompletion(CompletionException());
+		else if (_thread == Thread.CurrentThread)
+			return;
+		else if (!_thread.Join(SpRingCore<T>.ShutdownTimeoutMs)) {
+			_completionTcs.TrySetException(SpRingCore<T>.StuckConsumer(_thread.Name!, QueuedApprox));
+			return;
+		}
+
+		_itemEvt.Dispose();
 	}
 
 	// --- producers (any thread, concurrently) ---------------------------------------------------------
@@ -199,6 +207,13 @@ internal sealed class MpRingCore<T> : IDisposable {
 
 			Thread.SpinWait(ClaimBackoff);
 		}
+	}
+
+	internal bool BatchEndRequested => _batchEndRequested;
+
+	/// <summary>Consumer, right before it runs the batch end: requests from here on are new ones.</summary>
+	internal void AcknowledgeBatchEnd() {
+		if (_batchEndRequested) _batchEndRequested = false;
 	}
 
 	/// <summary>

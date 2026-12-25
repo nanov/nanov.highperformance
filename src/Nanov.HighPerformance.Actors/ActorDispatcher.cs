@@ -72,7 +72,8 @@ public sealed class ActorDispatcher<TKey, TMsg, TState, TActor> : IDisposable
 		if (maxParked == 0) maxParked = host.MaxInWorkers + 2 * ring + 4 * CheckEvery;
 		_parked = host.EnableParking(RequestPump, maxParked);
 		_inbox = new(new(host, _parked), ring, "actor-dispatcher", releaseEvery: ring / 2);
-		MaxQueued = _inbox.Capacity + host.MaxInWorkers + maxParked;
+		// A slot can be free again while its message is still being handled: one more per thread.
+		MaxQueued = _inbox.Capacity + 1 + host.MaxInWorkers + host.WorkerCount + maxParked;
 	}
 
 	// A full worker has room again, or a stall check is due: the dispatcher sees to it at its next run end.
@@ -80,7 +81,7 @@ public sealed class ActorDispatcher<TKey, TMsg, TState, TActor> : IDisposable
 
 	/// <summary>
 	///   The most messages this dispatcher and its host hold at any time, in every queue together: the
-	///   dispatcher's ring, the workers' rings, parked messages and those held back for merging. Fixed at
+	///   dispatcher's ring, the workers' rings, parked messages, those held back for merging and those being handled. Fixed at
 	///   construction, so queue memory is at most this times the size of a message (for merging actors: of a
 	///   merged message, whose size is up to the actor). Not included: messages in the hands of producers
 	///   that wait, and the state of loaded actors.

@@ -348,6 +348,64 @@ public class StuckWorkerTests {
 		}
 	}
 
+	private readonly struct FlakyLoadActor : IActor<int, Msg, long> {
+		private readonly Recorder _rec;
+
+		public FlakyLoadActor(Recorder rec) => _rec = rec;
+
+		public void Load(int key, out long state) {
+			state = 0;
+			if (key % 2 == 0) throw new InvalidOperationException("load");
+		}
+
+		public void Save(int key, in long state) { }
+		public void Unload(int key, ref long state) { }
+		public void Receive(int key, ref long state, in Msg msg) => StuckWorkerTests.Receive(_rec, key, in msg);
+		public void OnError(int key, Exception error) => Interlocked.Increment(ref _rec.Handled);
+	}
+
+	// A failed Load must not leave its worker looking stuck: a rescue would then take messages from it while
+	// it runs, and two workers would handle the same one.
+	[Test]
+	public void A_Failed_Load_Leaves_Nothing_To_Rescue() {
+		const int n = 200_000;
+		var rec = new Recorder { GateKey = -1 };
+		var host = new BalancedActorHost<int, Msg, long, FlakyLoadActor>(new(rec), Workers, Capacity) { RescueAlways = true };
+		using var d = new ActorDispatcher<int, Msg, long, FlakyLoadActor>(host, 64);
+		d.Start();
+		for (var i = 0; i < n; i++) {
+			d.Tell(i % 7, new(0, i));
+			if (i % 50 == 0) Thread.SpinWait(i % 1_000); // let the workers run dry in between
+		}
+
+		d.TryComplete();
+		Assert.That(d.Completion.Wait(20_000), Is.True);
+		Assert.That((rec.Handled, rec.OrderViolations, rec.Overlaps), Is.EqualTo(((long)n, 0, 0)));
+	}
+
+	// Every worker stuck, one ring full and one not: the full one's messages are parked, and the dispatcher
+	// goes on to use the room there is.
+	[Test]
+	public void With_Every_Worker_Stuck_Remaining_Room_Is_Still_Used() {
+		var rec = new Recorder { GateBelow = 2 };
+		var host = new BalancedActorHost<int, Msg, long, FifoActor>(new(rec), 2, Capacity);
+		using var d = new ActorDispatcher<int, Msg, long, FifoActor>(host, 256);
+		using var open = new OpenGate(rec);
+		d.Start();
+		rec.Gate.Reset();
+		d.Tell(0, new(0, 0));
+		WorkerTestUtil.AwaitProgress(() => Volatile.Read(ref rec.Held), 1);
+		d.Tell(1, new(0, 0));
+		WorkerTestUtil.AwaitProgress(() => Volatile.Read(ref rec.Held), 2);
+		Thread.Sleep(50); // both are marked stalled
+		for (var i = 1; i <= 40; i++) d.Tell(0, new(0, i));
+		WorkerTestUtil.AwaitProgress(() => host.ParkedCount, 41 - Capacity);
+		rec.Gate.Set();
+		d.TryComplete();
+		Assert.That(d.Completion.Wait(10_000), Is.True);
+		Assert.That((rec.Handled, rec.OrderViolations), Is.EqualTo((42L, 0)));
+	}
+
 	// The worker gets stuck delivering its merge window: messages it already holds for other actors move too.
 	[Test]
 	public void Messages_Held_Back_For_Merging_Are_Rescued() {

@@ -38,7 +38,10 @@ public sealed class ValueSpWorker<T, THandler> : IDisposable, IWorkerQueue
 	private static void ClearTrampoline(object holder, ref T slot) =>
 		Unsafe.As<ValueSpWorker<T, THandler>>(holder)._handler.Clear(ref slot);
 
-	/// <summary>Completes when the worker has drained and exited (after TryComplete() or Dispose()).</summary>
+	/// <summary>
+	///   Completes when the worker has drained and exited. Cancelled by <see cref="Dispose" /> or the start
+	///   token; faulted if Dispose gave up on a stuck handler.
+	/// </summary>
 	public Task Completion => _core.Completion;
 
 	/// <summary>Approximate items currently queued (<c>Tail − Head</c>). Lock-free, racy by a few.</summary>

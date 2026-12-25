@@ -32,7 +32,10 @@ public sealed class MpWorker<T, THandler> : IDisposable, IWorkerQueue
 		_core = new MpRingCore<T>(capacity, threadName ?? $"MpWorker<{typeof(T).Name}>", RunLoop, releaseEvery);
 	}
 
-	/// <summary>Completes when the worker has drained and exited (after TryComplete() or Dispose()).</summary>
+	/// <summary>
+	///   Completes when the worker has drained and exited. Cancelled by <see cref="Dispose" /> or the start
+	///   token; faulted if Dispose gave up on a stuck handler.
+	/// </summary>
 	public Task Completion => _core.Completion;
 
 	/// <summary>Approximate items claimed and not yet released. Lock-free, racy by a few.</summary>
@@ -75,8 +78,8 @@ public sealed class MpWorker<T, THandler> : IDisposable, IWorkerQueue
 	public bool TryDispatch(T item) => _core.TryEnqueueNow(item);
 
 	/// <summary>
-	///   Have the worker thread call the handler's <c>OnBatchEnd</c> soon, even if no items arrive: at its
-	///   next run end, or now if it is waiting. Any thread; requests made before it runs fold into one. For a
+	///   Have the worker thread call the handler's <c>OnBatchEnd</c> soon, even if no items arrive: before
+	///   the next claimed batch, or now if it is waiting. Any thread; requests made before it runs fold into one. For a
 	///   handler that also has work that doesn't come through the ring.
 	/// </summary>
 	public void RequestBatchEnd() => _core.RequestBatchEnd();
@@ -89,28 +92,34 @@ public sealed class MpWorker<T, THandler> : IDisposable, IWorkerQueue
 			var inRun = false;
 			// Follow the published marks claim by claim (one mark read per claim, none per item). A run ends
 			// when the claim at head is not published yet: publish the head, so an empty ring always means
-			// everything is released before the worker waits, then OnBatchEnd, then wait.
+			// everything is released before the worker waits, then OnBatchEnd, then wait. Producers that outpace
+			// the handler keep the ring from ever running dry, so a run also ends after Capacity items, and
+			// between claims when a batch end was requested.
+			var runEnd = 0L;
 			while (true) {
-				if (!_core.TryClaimPublished(head, out var end)) {
+				var claimed = _core.TryClaimPublished(head, out var end);
+				if (inRun && (!claimed || head >= runEnd || _core.BatchEndRequested)) {
+					inRun = false;
 					if (pending > 0) {
 						_core.PublishHead(head);
 						pending = 0;
 					}
 
-					if (inRun) {
-						inRun = false;
-						try {
-							_handler.OnBatchEnd();
-						}
-						catch (Exception ex) {
-							_handler.OnError(ex);
-						}
+					_core.AcknowledgeBatchEnd();
+					try {
+						_handler.OnBatchEnd();
 					}
-
-					if (!_core.WaitForClaim(head, out end)) break;
+					catch (Exception ex) {
+						_handler.OnError(ex);
+					}
 				}
 
-				inRun = true;
+				if (!claimed && !_core.WaitForClaim(head, out end)) break;
+				if (!inRun) {
+					inRun = true;
+					runEnd = head + _core.Capacity;
+				}
+
 				if (end == head) continue; // RequestBatchEnd: an empty run
 
 				do {

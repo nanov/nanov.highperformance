@@ -39,7 +39,10 @@ public sealed class SpWorker<T, THandler> : IDisposable, IWorkerQueue
 		_core.SetReleaseStep(releaseEvery);
 	}
 
-	/// <summary>Completes when the worker has drained and exited (after TryComplete() or Dispose()).</summary>
+	/// <summary>
+	///   Completes when the worker has drained and exited. Cancelled by <see cref="Dispose" /> or the start
+	///   token; faulted if Dispose gave up on a stuck handler.
+	/// </summary>
 	public Task Completion => _core.Completion;
 
 	/// <summary>Approximate items currently queued (<c>Tail − Head</c>). Lock-free, racy by a few.</summary>
@@ -79,7 +82,8 @@ public sealed class SpWorker<T, THandler> : IDisposable, IWorkerQueue
 	///   accumulated, before the producer blocks on a full ring, and before a plain <see cref="Dispatch" />.
 	///   Call <see cref="Flush" /> at the end of each batch (e.g. after each bounded poll); until then up to
 	///   that many items can sit unpublished. Same single-producer contract and blocking back-pressure as
-	///   <see cref="Dispatch" />. Returns false if the worker has been completed or disposed.
+	///   <see cref="Dispatch" />. Returns false if the worker has been completed or disposed; items still staged
+	///   at that point are lost.
 	/// </summary>
 	[MethodImpl(MethodImplOptions.AggressiveInlining)]
 	public bool DispatchDeferred(T item) => _core.TryEnqueueDeferred(item);

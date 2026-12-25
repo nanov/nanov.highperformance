@@ -1,6 +1,6 @@
 # Nanov.HighPerformance.Threading.Workers
 
-The **SPSC worker family** — bounded-mailbox actors / pipeline stages backed by a power-of-two ring
+The **SPSC worker family**, plus a multi-producer worker — bounded-mailbox actors / pipeline stages backed by a power-of-two ring
 buffer, with **zero per-message allocation**, blocking backpressure, drain-on-complete, and
 cancellation. Seven workers in one assembly:
 
@@ -70,11 +70,13 @@ e.g. `AsyncSpWorker_Ref` measures 103 KB/op vs 1.5 KB/op for the pooled variant 
 
 ### Handler interface
 
-Every handler has three members; `OnError` is **always synchronous** (even on the async workers):
+Every handler has these members, and the sync copy handler (`IWorkerHandler<T>`) also has
+`OnBatchEnd`; `OnError` is **always synchronous** (even on the async workers):
 
 ```csharp
 public interface IWorkerHandler<in T> {
   void Handle(T item);              // FIFO, on the worker thread
+  void OnBatchEnd();                // end of a run of items: flush what you buffered; may be empty
   void OnError(Exception error);    // Handle threw — sync; worker continues to the next item
   void OnCompleted(Exception? error); // drained & exiting; null = normal, else cancel/fault
 }
@@ -175,7 +177,9 @@ For `AsyncValueSpWorker`, the handler must **not** be `async` (a `ref struct` ca
   (drops pending items); `Completion` resolves as `OperationCanceledException`.
 - `TryComplete(Exception? = null)` — soft stop: drain remaining items, then exit. A non-null
   exception faults `Completion`. Returns false if already completing.
-- `Dispose()` — hard stop: drop pending items, join the thread (1s), release events.
+- `Dispose()` — hard stop: drop pending items, wait up to 1 s for the worker to exit. `Completion` is
+  then **cancelled** (awaiting it throws), unless the worker had already completed. If a handler is stuck
+  and the worker can't exit, `Completion` faults with a `TimeoutException`.
 - `Completion` (`Task`) — resolves once the worker has drained and exited.
 - **Hard stop drops** queued items; **soft complete drains** them.
 

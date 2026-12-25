@@ -40,7 +40,10 @@ public sealed class ConflationSpWorker<TKey, TValue, THandler> : IDisposable, IW
 			threadName ?? $"ConflationSpWorker<{typeof(TKey).Name},{typeof(TValue).Name}>", RunLoop);
 	}
 
-	/// <summary>Completes when the worker has drained and exited (after TryComplete() or Dispose()).</summary>
+	/// <summary>
+	///   Completes when the worker has drained and exited. Cancelled by <see cref="Dispose" /> or the start
+	///   token; faulted if Dispose gave up on a stuck handler.
+	/// </summary>
 	public Task Completion => _ring.Completion;
 
 	/// <summary>Approximate distinct keys currently queued (<c>Tail − Head</c>). Lock-free, racy by a few.</summary>
@@ -104,8 +107,8 @@ public sealed class ConflationSpWorker<TKey, TValue, THandler> : IDisposable, IW
 	public bool TryComplete(Exception? exception = null) => _ring.TryComplete(exception);
 
 	public void Dispose() {
-		_ring.Dispose();
-		_map.Dispose();
+		// A consumer that didn't exit may still read the map: leave it to the GC then.
+		if (_ring.Shutdown()) _map.Dispose();
 	}
 
 	private void RunLoop() {

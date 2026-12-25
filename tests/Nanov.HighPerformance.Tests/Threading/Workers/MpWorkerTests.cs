@@ -106,6 +106,61 @@ public class MpWorkerTests {
 	}
 
 	[Test]
+	public void Dispose_Inside_A_Handler_Does_Not_Wait_For_Itself() {
+		Rec w = null!;
+		var took = TimeSpan.MaxValue;
+		w = new Rec(8, _ => {
+			var start = System.Diagnostics.Stopwatch.GetTimestamp();
+			w.Dispose();
+			took = System.Diagnostics.Stopwatch.GetElapsedTime(start);
+		});
+		w.Start();
+		w.Dispatch(1);
+		Assert.That(SpinWait.SpinUntil(() => w.Completion.IsCompleted, 5_000), Is.True);
+		Assert.That(w.Completion.IsCanceled, Is.True);
+		Assert.That(took, Is.LessThan(TimeSpan.FromMilliseconds(900)));
+	}
+
+	private sealed class Feedback {
+		public MpWorker<int, FeedbackHandler> Worker = null!;
+		public int BatchEnds;
+		public volatile bool Stop;
+	}
+
+	private readonly struct FeedbackHandler : IWorkerHandler<int> {
+		private readonly Feedback _f;
+		public FeedbackHandler(Feedback f) => _f = f;
+
+		public void Handle(int item) {
+			if (!_f.Stop) _f.Worker.TryDispatch(item); // the ring never runs dry
+		}
+
+		public void OnBatchEnd() => Interlocked.Increment(ref _f.BatchEnds);
+		public void OnError(Exception error) { }
+		public void OnCompleted(Exception? error) { }
+	}
+
+	[Test]
+	public void Batch_Ends_Come_Even_If_The_Ring_Never_Runs_Dry() {
+		var f = new Feedback();
+		using var w = new MpWorker<int, FeedbackHandler>(new(f), 1 << 20);
+		f.Worker = w;
+		for (var i = 0; i < 8; i++) w.Dispatch(i);
+		w.Start();
+		for (var i = 0; i < 100; i++) {
+			var before = Volatile.Read(ref f.BatchEnds);
+			w.RequestBatchEnd();
+			WorkerTestUtil.AwaitProgress(() => Volatile.Read(ref f.BatchEnds), before + 1);
+		}
+
+		var asked = Volatile.Read(ref f.BatchEnds);
+		WorkerTestUtil.AwaitProgress(() => Volatile.Read(ref f.BatchEnds), asked + 2); // after Capacity items, unasked
+		f.Stop = true;
+		w.TryComplete();
+		Assert.That(w.Completion.Wait(5_000), Is.True);
+	}
+
+	[Test]
 	public void Batch_Is_Contiguous() {
 		using var w = new Rec(16);
 		w.Start();

@@ -182,6 +182,18 @@ Regression net: `BatchedReleaseTests` (+ `SignalingStressTests` for the park chu
   - `AsyncAutoResetEvent` is a lock-free single-waiter event; its invariants live in its XML doc
     (`Internal/AsyncAutoResetEvent.cs`). Regression net: `AsyncAutoResetEventTests`.
 
+## Dispose / shutdown
+
+`SpRingCore.Shutdown` (and `MpRingCore.Dispose`, same rules) stops the worker, waits up to 1 s for the
+consumer, and only then frees the wait handles. Don't go back to ignoring the wait's result:
+
+- **Never started:** resolve `Completion` there; no consumer exists to do it.
+- **Consumer didn't exit:** fault `Completion` with a `TimeoutException`, leave the handles alone, return
+  false. The keyed workers then keep their map: the consumer may still read it.
+- **On the worker thread** (Dispose inside a handler): no self-join.
+
+Regression net: the `Dispose_*` tests in `DispatchWorkerContractTests`.
+
 ## DEBUG-only producer overlap guard
 
 `SpRingCore.DebugBeginProduce`/`DebugEndProduce` (`[Conditional("DEBUG")]` + bodies/field under
@@ -293,6 +305,8 @@ doc. Things to not get wrong:
   The consumer takes the gate only when that space exists, not per release step.
 - **Lost claim CAS → `SpinWait(32)` backoff.** Only contended claims pay it (4 producers, single
   dispatch: about 110 → 22–26 ns).
+- **A run is bounded:** it also ends after `Capacity` items and between claims when a batch end was requested.
+  Producers that outpace the handler would otherwise starve `OnBatchEnd` for good.
 - **`RequestBatchEnd`** sets its flag, then Sets the event unconditionally, like shutdown. The wait loop
   reads the flag after every Reset and returns an empty claim (`end == head`), which `RunLoop` must accept.
 - Regression net: `MpWorkerTests` (contract fixture + multi-producer order, laps, wrap, close races,

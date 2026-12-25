@@ -37,6 +37,22 @@ public class SpWorkerTests {
 	}
 
 	[Test]
+	public void Dispose_Inside_A_Handler_Does_Not_Wait_For_Itself() {
+		Rec w = null!;
+		var took = TimeSpan.MaxValue;
+		w = new Rec(8, _ => {
+			var start = System.Diagnostics.Stopwatch.GetTimestamp();
+			w.Dispose();
+			took = System.Diagnostics.Stopwatch.GetElapsedTime(start);
+		});
+		w.Start();
+		w.Dispatch(1);
+		Assert.That(SpinWait.SpinUntil(() => w.Completion.IsCompleted, 5_000), Is.True);
+		Assert.That(w.Completion.IsCanceled, Is.True);
+		Assert.That(took, Is.LessThan(TimeSpan.FromMilliseconds(900)));
+	}
+
+	[Test]
 	public void Capacity_Rounds_Up_To_Power_Of_2() {
 		using var w = new Rec(5);
 		w.Start();

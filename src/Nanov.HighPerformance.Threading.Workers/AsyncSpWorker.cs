@@ -27,7 +27,10 @@ public sealed class AsyncSpWorker<T, THandler> : IDisposable, IWorkerQueue
 		_core = new SpRingCore<T>(capacity); // ThreadPool-async mode — no dedicated thread
 	}
 
-	/// <summary>Completes when the worker has drained and exited.</summary>
+	/// <summary>
+	///   Completes when the worker has drained and exited. Cancelled by <see cref="Dispose" /> or the start
+	///   token; faulted if Dispose gave up on a stuck handler.
+	/// </summary>
 	public Task Completion => _core.Completion;
 
 	/// <summary>Approximate items currently queued (<c>Tail − Head</c>). Lock-free, racy by a few.</summary>

@@ -92,6 +92,7 @@ internal sealed class SpRingCore<T> : IDisposable {
 	private CancellationTokenRegistration _ctRegistration;
 	private bool _disposed;
 	private Task? _loopTask; // ThreadPool-async mode only: the worker's consume loop (see StartLoop)
+	private bool _started;
 	private volatile bool _stop; // hard stop (Dispose / cancel) — drop remaining
 	// Consumer index (Head) and producer index (Tail) on separate cache lines: each is written every
 	// item by a different core, so co-locating them ping-pongs the line. 128-byte stride covers Apple
@@ -164,6 +165,7 @@ internal sealed class SpRingCore<T> : IDisposable {
 		_ct = ct;
 		if (ct.CanBeCanceled)
 			_ctRegistration = ct.Register(static s => ((SpRingCore<T>)s!).OnCancel(), this);
+		_started = true;
 		_thread?.Start(); // ThreadPool-async workers launch their own loop after Start (StartLoop)
 	}
 
@@ -225,26 +227,53 @@ internal sealed class SpRingCore<T> : IDisposable {
 		_ctRegistration.Dispose();
 	}
 
-	public void Dispose() {
-		if (_disposed) return;
+	public void Dispose() => Shutdown();
+
+	internal const int ShutdownTimeoutMs = 1000;
+
+	/// <summary>
+	///   Hard-stop the worker, wait up to <see cref="ShutdownTimeoutMs" /> for its consumer to exit, then free
+	///   the wait handles. True if the consumer is known to be gone, so the caller may tear down what it uses.
+	///   <list type="bullet">
+	///     <item>Never started: no consumer will ever resolve <see cref="Completion" />, so do it here.</item>
+	///     <item>The consumer didn't exit (a stuck handler): fault <see cref="Completion" /> with a
+	///     <see cref="TimeoutException" /> and leave the handles to their finalizers: the consumer may still
+	///     use them. Its own <see cref="SetCompletion" /> is then a no-op.</item>
+	///     <item>Called on the worker thread (Dispose inside a handler): it can't wait for itself. The loop
+	///     exits on <c>_stop</c> once the handler returns, and completes as usual.</item>
+	///   </list>
+	/// </summary>
+	internal bool Shutdown() {
+		if (_disposed) return false;
 		_disposed = true;
 		SignalStop(); // wake both sides so they observe _stop and exit
-		var exited = false;
-		try {
-			exited = _thread is not null ? _thread.Join(1000) : _loopTask?.Wait(1000) ?? true;
-		}
-		catch {
-			exited = true; // the loop task faulted: it has exited
-		}
-
-		// Free the events only once the consumer is gone: one still running (preempted past its _stop check)
-		// would otherwise hit ObjectDisposedException in Wait/Reset, unhandled on its own thread.
-		if (exited) {
-			_itemEvt.Dispose();
-			_spaceEvt.Dispose();
+		if (!_started)
+			SetCompletion(CompletionException());
+		else if (_thread == Thread.CurrentThread)
+			return false;
+		else if (!ConsumerExited()) {
+			_completionTcs.TrySetException(StuckConsumer(_thread?.Name ?? "async worker loop", QueuedApprox));
+			return false;
 		}
 
+		_itemEvt.Dispose();
+		_spaceEvt.Dispose();
 		GC.SuppressFinalize(this);
+		return true;
+	}
+
+	internal static TimeoutException StuckConsumer(string name, int queued) => new(
+		$"Worker '{name}' ({typeof(T).Name}) did not exit within {ShutdownTimeoutMs} ms of Dispose; " +
+		$"{queued} item(s) still queued. A handler is likely stuck.");
+
+	private bool ConsumerExited() {
+		if (_thread is not null) return _thread.Join(ShutdownTimeoutMs);
+		try {
+			return _loopTask?.Wait(ShutdownTimeoutMs) ?? true;
+		}
+		catch (AggregateException) {
+			return true; // the loop faulted: it has exited
+		}
 	}
 
 	/// <summary>

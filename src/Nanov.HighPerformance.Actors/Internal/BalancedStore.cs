@@ -126,6 +126,7 @@ internal sealed class BalancedWorker<TKey, TMsg, TState, TActor>
 	private int _published;
 	private PaddedCursor _done;
 	private int _taken;
+	private int _stuck; // the sender's: see TryBeginTakeBack
 	private int _current = -1;
 	private PaddedCursor _inActor; // slot + 1 while in that actor's code (TryBeginTakeBack)
 	private PaddedCursor _halt; // written by the sender
@@ -154,7 +155,8 @@ internal sealed class BalancedWorker<TKey, TMsg, TState, TActor>
 	public bool TryBeginTakeBack() {
 		Volatile.Write(ref _halt.Value, 1);
 		Interlocked.MemoryBarrierProcessWide();
-		if (Volatile.Read(ref _inActor.Value) != 0) return true;
+		_stuck = Volatile.Read(ref _inActor.Value) - 1; // read once: the worker may leave, and wait, from here on
+		if (_stuck >= 0) return true;
 		EndTakeBack();
 		return false;
 	}
@@ -165,7 +167,7 @@ internal sealed class BalancedWorker<TKey, TMsg, TState, TActor>
 	public int Taken => _taken;
 
 	/// <summary>Frozen only: the slot whose actor the worker is in.</summary>
-	public int Stuck => _inActor.Value - 1;
+	public int Stuck => _stuck;
 
 	/// <summary>
 	///   Frozen only: the slot of the envelope being handled, -1 between envelopes. It differs from
@@ -219,7 +221,7 @@ internal sealed class BalancedWorker<TKey, TMsg, TState, TActor>
 		_taken = _handled + 1;
 		if (envelope.Kind == EnvelopeKind.Message)
 			Receive(envelope.Slot, in envelope.Msg);
-		else
+		else if (envelope.Kind != EnvelopeKind.Moved)
 			Command(envelope.Slot, envelope.Kind);
 
 		if (++_handled - _published >= PublishEvery) Publish();
@@ -331,8 +333,8 @@ internal sealed class BalancedWorker<TKey, TMsg, TState, TActor>
 		ref var state = ref chunk.States[i];
 		EnterActor(slot);
 		try {
-			if (!chunk.Loaded[i] && !Activate(chunk, i)) return; // Load failed: reported, message skipped
-			_actor.Receive(chunk.Keys[i], ref state, in msg);
+			if (chunk.Loaded[i] || Activate(chunk, i)) // else Load failed: reported, message skipped
+				_actor.Receive(chunk.Keys[i], ref state, in msg);
 		}
 		catch (Exception ex) {
 			// Fail-stop: the state may be half-updated, so drop it without Save/Unload.

@@ -42,7 +42,10 @@ public sealed class CoalescingSpWorker<TKey, TValue, THandler> : IDisposable, IW
 			threadName ?? $"CoalescingSpWorker<{typeof(TKey).Name},{typeof(TValue).Name}>", RunLoop);
 	}
 
-	/// <summary>Completes when the worker has drained and exited (after TryComplete() or Dispose()).</summary>
+	/// <summary>
+	///   Completes when the worker has drained and exited. Cancelled by <see cref="Dispose" /> or the start
+	///   token; faulted if Dispose gave up on a stuck handler.
+	/// </summary>
 	public Task Completion => _ring.Completion;
 
 	/// <summary>Approximate dirty keys currently queued (<c>Tail − Head</c>). Lock-free, racy by a few.</summary>
@@ -61,6 +64,10 @@ public sealed class CoalescingSpWorker<TKey, TValue, THandler> : IDisposable, IW
 	public bool Dispatch(TKey key, TValue value) {
 		_ring.DebugBeginProduce(); // DEBUG-only overlap guard; the whole Dispatch is the transaction
 		try {
+			// Hard stop (Dispose/cancel) tears the map down, so bail before touching it.
+			if (_ring.IsStopped)
+				return false;
+
 			ref var cell = ref _map.GetOrAddRef(key, out var existing, out var index);
 
 			// HOT PATH: an existing cell still queued (Available) → coalesce the new value into the
@@ -131,8 +138,8 @@ public sealed class CoalescingSpWorker<TKey, TValue, THandler> : IDisposable, IW
 	public bool TryComplete(Exception? exception = null) => _ring.TryComplete(exception);
 
 	public void Dispose() {
-		_ring.Dispose();
-		_map.Dispose();
+		// A consumer that didn't exit may still read the map: leave it to the GC then.
+		if (_ring.Shutdown()) _map.Dispose();
 	}
 
 	private void RunLoop() {

@@ -61,6 +61,7 @@ public sealed class BalancedActorHost<TKey, TMsg, TState, TActor> : IDisposable
 	private bool _checkArmed;
 	private int _checkDue; // set by the timer
 	private readonly int[] _doneAtCheck; // per worker: its done count at the last check
+	private readonly int[] _sentAtCheck; // and its sent count: it had work then if they differ
 	private readonly int[] _checksToSkip; // per worker: checks left before a rescue; -1 while it moves
 
 	/// <param name="actor">The actor behaviour; copied into every worker.</param>
@@ -84,6 +85,7 @@ public sealed class BalancedActorHost<TKey, TMsg, TState, TActor> : IDisposable
 		_movedAt = new int[workerCount];
 		_totalWhenMoved = new int[workerCount];
 		_doneAtCheck = new int[workerCount];
+		_sentAtCheck = new int[workerCount];
 		_checksToSkip = new int[workerCount];
 		_shared = new(workerCount) { Running = workerCount };
 		_workers = new SpWorker<SlotEnvelope<TMsg>, BalancedHandler<TKey, TMsg, TState, TActor>>[workerCount];
@@ -320,7 +322,7 @@ public sealed class BalancedActorHost<TKey, TMsg, TState, TActor> : IDisposable
 			if (_parked!.CountOf(w) != 0) PumpParked();
 			var stalled = Stalled(w);
 			if (CanSend(w) && !(idle && stalled && AnyHealthy())) return Stage(ref route, w, in envelope);
-			var other = LeastLoadedWithRoom();
+			var other = LeastLoadedWithRoom(healthyOnly: AnyHealthy()); // all stalled: any room will do
 			if (other >= 0) {
 				if (idle) return Stage(ref route, other, in envelope);
 				if (TryPark(key, ref route, w, in envelope)) return true;
@@ -429,10 +431,10 @@ public sealed class BalancedActorHost<TKey, TMsg, TState, TActor> : IDisposable
 		return best;
 	}
 
-	private int LeastLoadedWithRoom() {
+	private int LeastLoadedWithRoom(bool healthyOnly) {
 		var best = -1;
 		for (var w = 0; w < _workers.Length; w++)
-			if (CanSend(w) && !Stalled(w) && (best < 0 || Backlog(w) < Backlog(best))) best = w;
+			if (CanSend(w) && (!healthyOnly || !Stalled(w)) && (best < 0 || Backlog(w) < Backlog(best))) best = w;
 		return best;
 	}
 
@@ -553,7 +555,7 @@ public sealed class BalancedActorHost<TKey, TMsg, TState, TActor> : IDisposable
 		_checkArmed = false;
 		for (var w = 0; w < _workers.Length; w++) {
 			Refresh(w);
-			if (Backlog(w) != 0 && _knownDone[w] == _doneAtCheck[w]) {
+			if (_sentAtCheck[w] != _knownDone[w] && _knownDone[w] == _doneAtCheck[w]) {
 				_movedAt[w] = _knownDone[w];
 				_totalWhenMoved[w] = _totalKnownDone - StallAfter * _workers.Length;
 				if (_checksToSkip[w] < 0) _checksToSkip[w] = 0;
@@ -562,6 +564,7 @@ public sealed class BalancedActorHost<TKey, TMsg, TState, TActor> : IDisposable
 			}
 
 			_doneAtCheck[w] = _knownDone[w];
+			_sentAtCheck[w] = _sent[w];
 		}
 
 		for (var w = 0; w < _workers.Length; w++) {

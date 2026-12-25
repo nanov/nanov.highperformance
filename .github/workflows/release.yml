@@ -73,7 +73,9 @@ jobs:
           -p:VersionSuffix=${{ steps.ver.outputs.version_suffix }}
 
       - name: Test
-        run: dotnet test -c Release --no-build --verbosity normal
+        # The Actors library isn't packed, and its tests are timing-sensitive on small runners, so they don't
+        # gate the Workers release. CI runs them.
+        run: dotnet test -c Release --no-build --verbosity normal --filter "FullyQualifiedName!~Tests.Actors"
 
       - name: Pack
         run: >

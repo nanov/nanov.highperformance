@@ -255,8 +255,33 @@ public abstract class DispatchWorkerContractTests {
 	}
 
 	[Test]
-	public void Dispose_Without_Start_Does_Not_Throw() {
+	public void Dispose_Without_Start_Cancels_Completion() {
 		var w = Create(8);
 		Assert.DoesNotThrow(() => w.Dispose());
+		Assert.That(SpinWait.SpinUntil(() => w.Completion.IsCompleted, 2_000), Is.True, "must not stay pending");
+		Assert.That(w.Completion.IsCanceled, Is.True);
+	}
+
+	[Test]
+	public void Dispose_With_A_Stuck_Handler_Faults_Completion() {
+		using var entered = new ManualResetEventSlim();
+		using var gate = new ManualResetEventSlim();
+		var w = Create(8, _ => {
+			entered.Set();
+			gate.Wait();
+		});
+		w.Start();
+		w.Dispatch(1);
+		w.Dispatch(2);
+		Assert.That(entered.Wait(5_000), Is.True);
+		w.Dispose(); // gives up after a second
+
+		Assert.That(w.Completion.IsFaulted, Is.True, "a worker that didn't exit must not look stopped");
+		Assert.That(w.Completion.Exception!.InnerException, Is.InstanceOf<TimeoutException>());
+		gate.Set(); // the worker exits now, without touching freed handles
+		Assert.That(SpinWait.SpinUntil(() => {
+			lock (w.CompletedWith) return w.CompletedWith.Count == 1;
+		}, 5_000), Is.True);
+		Assert.That(w.Errors, Is.Empty);
 	}
 }
