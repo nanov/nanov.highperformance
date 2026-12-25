@@ -11,7 +11,7 @@ The repository is organized as focused, independently-packaged libraries. Today 
 
 | Library | Package | What it is |
 | --- | --- | --- |
-| **[Threading.Workers](src/Nanov.HighPerformance.Threading.Workers/README.md)** | `Nanov.HighPerformance.Threading.Workers` | The **SPSC worker family** — bounded-mailbox actors / pipeline stages backed by a power-of-two ring buffer. Sync & async, copy & zero-copy, plus key-conflating (last-wins) and key-coalescing (exactly-once) workers. |
+| **[Threading.Workers](src/Nanov.HighPerformance.Threading.Workers/README.md)** | `Nanov.HighPerformance.Threading.Workers` | The **SPSC worker family** — bounded-mailbox actors / pipeline stages backed by a power-of-two ring buffer. Sync & async, copy & zero-copy, plus key-conflating (last-wins), key-coalescing (exactly-once) and multi-producer workers. |
 
 → **See the [Threading.Workers README](src/Nanov.HighPerformance.Threading.Workers/README.md)** for the
 full API, semantics, usage, and performance notes.

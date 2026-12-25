@@ -21,7 +21,8 @@ public interface IWorkerHandler<in T> {
 	///   was available when it last looked and is about to look again (and wait, if nothing new arrived).
 	///   The place for a stage to flush what it batched downstream (e.g. <c>Flush()</c> after
 	///   <c>DispatchDeferred</c>): every handled item is followed by a batch end before the worker waits, so
-	///   nothing is stranded. Leave empty if not needed; the call inlines away. Exceptions go to
+	///   nothing is stranded. <see cref="MpWorker{T, THandler}" /> also ends a run early when its ring never
+	///   runs dry, and may call this without any item (<c>RequestBatchEnd</c>). Leave empty if not needed; the call inlines away. Exceptions go to
 	///   <see cref="OnError" />.
 	/// </summary>
 	void OnBatchEnd();

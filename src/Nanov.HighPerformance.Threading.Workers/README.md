@@ -178,15 +178,16 @@ For `AsyncValueSpWorker`, the handler must **not** be `async` (a `ref struct` ca
 - `TryComplete(Exception? = null)` — soft stop: drain remaining items, then exit. A non-null
   exception faults `Completion`. Returns false if already completing.
 - `Dispose()` — hard stop: drop pending items, wait up to 1 s for the worker to exit. `Completion` is
-  then **cancelled** (awaiting it throws), unless the worker had already completed. If a handler is stuck
-  and the worker can't exit, `Completion` faults with a `TimeoutException`.
+  then **cancelled** (awaiting it throws), unless the worker had already completed or `TryComplete` was
+  given an exception. If a handler is stuck and the worker can't exit, `Completion` faults with a
+  `TimeoutException`. Don't call it inside an *async* handler: it would wait that second for itself.
 - `Completion` (`Task`) — resolves once the worker has drained and exited.
 - **Hard stop drops** queued items; **soft complete drains** them.
 
 ### Errors
 
 A throwing `Handle`/`HandleAsync` is reported to the handler's synchronous `OnError` and the worker
-**continues** with the next item. `OnCompleted`/`OnCompletedAsync` runs once on exit (use it to
+**continues** with the next item. `OnCompleted`/`OnCompletedAsync` runs once when a started worker exits (use it to
 propagate completion to a downstream stage in a pipeline).
 
 ### Telemetry

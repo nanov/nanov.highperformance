@@ -211,9 +211,15 @@ internal sealed class MpRingCore<T> : IDisposable {
 
 	internal bool BatchEndRequested => _batchEndRequested;
 
-	/// <summary>Consumer, right before it runs the batch end: requests from here on are new ones.</summary>
+	/// <summary>
+	///   Consumer, right before it runs the batch end: requests from here on are new ones. A full fence after
+	///   the clear: the batch end's reads must not run ahead of it, or a request made in between is wiped out
+	///   by the clear although its batch end read the state from before the request.
+	/// </summary>
 	internal void AcknowledgeBatchEnd() {
-		if (_batchEndRequested) _batchEndRequested = false;
+		if (!_batchEndRequested) return;
+		_batchEndRequested = false;
+		Interlocked.MemoryBarrier();
 	}
 
 	/// <summary>
@@ -383,7 +389,7 @@ internal sealed class MpRingCore<T> : IDisposable {
 			end = Volatile.Read(ref PublishedRef(head));
 			if (end > head) return true;
 			if (_batchEndRequested) {
-				_batchEndRequested = false; // before the caller acts on it: a later request is a new one
+				// Left up: the caller acknowledges it right before the batch end.
 				end = head;
 				return true;
 			}

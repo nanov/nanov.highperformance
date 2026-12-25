@@ -124,6 +124,14 @@ public class ActorDispatcherTests {
 	}
 
 	[Test]
+	public void Dispose_Without_Start_Cancels_Completion() {
+		var d = NewDispatcher(new());
+		d.Dispose();
+		Assert.That(SpinWait.SpinUntil(() => d.Completion.IsCompleted, 2_000), Is.True);
+		Assert.That(d.Completion.IsCanceled, Is.True);
+	}
+
+	[Test]
 	public void Dispose_Is_A_Hard_Stop_Without_Unload() {
 		var rec = new Recorder();
 		var d = NewDispatcher(rec);

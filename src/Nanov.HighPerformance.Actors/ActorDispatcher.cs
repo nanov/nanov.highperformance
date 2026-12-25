@@ -194,6 +194,7 @@ public sealed class ActorDispatcher<TKey, TMsg, TState, TActor> : IDisposable
 		_parked.Close();
 		_inbox.Dispose();
 		_host.Dispose();
+		if (stop is null) _completion.TrySetCanceled(); // never started: nothing else resolves it
 		stop?.Dispose();
 	}
 

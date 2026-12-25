@@ -247,7 +247,8 @@ internal sealed class SpRingCore<T> : IDisposable {
 		if (_disposed) return false;
 		_disposed = true;
 		SignalStop(); // wake both sides so they observe _stop and exit
-		if (!_started)
+		// Not _started for a thread: a Start in progress has set it, but Join needs a started thread.
+		if (_thread is null ? !_started : (_thread.ThreadState & System.Threading.ThreadState.Unstarted) != 0)
 			SetCompletion(CompletionException());
 		else if (_thread == Thread.CurrentThread)
 			return false;
@@ -256,8 +257,9 @@ internal sealed class SpRingCore<T> : IDisposable {
 			return false;
 		}
 
+		// _spaceEvt stays: a producer that this woke may still be on its way out of Wait, and its Reset would
+		// throw. Nothing to free: neither side ever asks for its WaitHandle.
 		_itemEvt.Dispose();
-		_spaceEvt.Dispose();
 		GC.SuppressFinalize(this);
 		return true;
 	}

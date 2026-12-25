@@ -263,6 +263,21 @@ public abstract class DispatchWorkerContractTests {
 	}
 
 	[Test]
+	public void Dispose_Makes_A_Blocked_Dispatch_Return_False() {
+		for (var round = 0; round < 300; round++) {
+			var w = Create(2); // never started: nothing else ever frees space, and Dispose waits for nobody
+			w.Dispatch(1);
+			w.Dispatch(2);
+			var result = Task.Factory.StartNew(() => w.Dispatch(3), TaskCreationOptions.LongRunning);
+			if (round % 10 == 0) Thread.Sleep(1); // parked in the kernel, not only spinning
+			else Thread.SpinWait(round * 20);
+			w.Dispose();
+			Assert.That(result.Wait(5_000), Is.True);
+			Assert.That(result.Result, Is.False);
+		}
+	}
+
+	[Test]
 	public void Dispose_With_A_Stuck_Handler_Faults_Completion() {
 		using var entered = new ManualResetEventSlim();
 		using var gate = new ManualResetEventSlim();
